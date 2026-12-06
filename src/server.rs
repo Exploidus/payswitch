@@ -12,6 +12,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::adapters::bitcoin::{
+    BitcoinOnChainAdapter, BtcNetwork, BtcUtxo, LightningAdapter, RailAdapter, SelectedBtcPlan,
+};
 use crate::compliance::ComplianceEngine;
 use crate::currency::Currency;
 use crate::ledger::{AccountType, Amount, Ledger, Transfer};
@@ -92,6 +95,38 @@ pub struct CrossBorderSettlementResponse {
     pub target_currency_amount: Amount,
 }
 
+#[derive(Deserialize)]
+pub struct BtcPayoutRequest {
+    pub debit_account_id: Uuid,
+    pub settlement_escrow_id: Uuid,
+    pub destination_address: String,
+    pub amount_sats: u64,
+    pub fee_rate_sat_vb: u64,
+    pub utxos: Vec<BtcUtxo>,
+}
+
+#[derive(Serialize)]
+pub struct BtcPayoutResponse {
+    pub transfer: Transfer,
+    pub plan: SelectedBtcPlan,
+    pub rail: &'static str,
+}
+
+#[derive(Deserialize)]
+pub struct LightningPayRequest {
+    pub debit_account_id: Uuid,
+    pub settlement_escrow_id: Uuid,
+    pub invoice: String,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct LightningPayResponse {
+    pub transfer: Transfer,
+    pub amount_sats: u64,
+    pub rail: &'static str,
+}
+
 #[derive(Serialize)]
 pub struct HealthStatus {
     pub status: &'static str,
@@ -108,6 +143,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/accounts/:id/credit", post(credit_inbound_handler))
         .route("/api/v1/transfers", post(execute_transfer_handler))
         .route("/api/v1/settlements/cross-border", post(cross_border_handler))
+        .route("/api/v1/btc/payout", post(btc_payout_handler))
+        .route("/api/v1/lightning/pay", post(lightning_pay_handler))
         .route("/api/v1/audit/tip", get(get_audit_tip_handler))
         .with_state(state)
 }
@@ -238,4 +275,83 @@ async fn cross_border_handler(
 async fn get_audit_tip_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let tip = state.ledger.audit_chain_tip();
     Json(ApiResponse::ok(format!("{:x?}", tip)))
+}
+
+async fn btc_payout_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BtcPayoutRequest>,
+) -> impl IntoResponse {
+    let adapter = BitcoinOnChainAdapter::new(BtcNetwork::Mainnet, 3);
+    let plan = match adapter.prepare_payout(
+        &req.destination_address,
+        &req.utxos,
+        req.amount_sats,
+        req.fee_rate_sat_vb,
+    ) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    };
+
+    let total_hold = Amount((plan.target_sats + plan.fee_sats) as u128);
+    match state.ledger.reserve_hold(
+        req.debit_account_id,
+        req.settlement_escrow_id,
+        total_hold,
+        Currency::BTC,
+    ) {
+        Ok(transfer) => (
+            StatusCode::CREATED,
+            Json(ApiResponse::ok(BtcPayoutResponse {
+                transfer,
+                plan,
+                rail: adapter.rail_name(),
+            })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    }
+}
+
+async fn lightning_pay_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LightningPayRequest>,
+) -> impl IntoResponse {
+    let adapter = LightningAdapter::new(BtcNetwork::Mainnet);
+    let amount_sats = match adapter.parse_and_validate_invoice(&req.invoice) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    };
+
+    let res = if let Some(ref key) = req.idempotency_key {
+        state.ledger.execute_transfer_idempotent(
+            key,
+            req.debit_account_id,
+            req.settlement_escrow_id,
+            Amount(amount_sats as u128),
+            Currency::BTC,
+        )
+    } else {
+        state.ledger.execute_transfer(
+            req.debit_account_id,
+            req.settlement_escrow_id,
+            Amount(amount_sats as u128),
+            Currency::BTC,
+        )
+    };
+
+    match res {
+        Ok(transfer) => {
+            if let Some(ref wal) = state.wal {
+                let _ = wal.append(&WalRecord::Transfer(transfer.clone()));
+            }
+            (
+                StatusCode::CREATED,
+                Json(ApiResponse::ok(LightningPayResponse {
+                    transfer,
+                    amount_sats,
+                    rail: adapter.rail_name(),
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    }
 }

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Rahad Bhuiya (Exploidus Labs) <rahadbhuiya2021@gmail.com>
 // Licensed under the GNU AGPL-3.0-or-later with Dual Commercial Licensing terms.
 
+pub mod bitcoin;
 pub mod iso20022;
 pub mod npsb;

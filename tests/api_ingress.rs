@@ -78,3 +78,73 @@ async fn test_api_account_provisioning_and_audit_tip() {
 
     assert_eq!(tip_response.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn test_api_btc_payout_and_lightning_pay() {
+    use payswitch::{AccountType, Amount, Currency};
+
+    let ledger = Arc::new(Ledger::new());
+    let vault = ledger.create_account(AccountType::Asset, Currency::BTC);
+    let sender = ledger.create_account(AccountType::Liability, Currency::BTC);
+    let escrow = ledger.create_account(AccountType::Liability, Currency::BTC);
+    ledger
+        .credit_inbound_settlement(vault, Amount(1_000_000), Currency::BTC)
+        .unwrap();
+    ledger
+        .credit_inbound_settlement(sender, Amount(1_000_000), Currency::BTC)
+        .unwrap();
+
+    let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
+    let app = create_router(Arc::new(AppState {
+        ledger: ledger.clone(),
+        wal: None,
+        compliance,
+    }));
+
+    // 1. On-chain BTC payout hold
+    let btc_payload = serde_json::json!({
+        "debit_account_id": sender,
+        "settlement_escrow_id": escrow,
+        "destination_address": "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        "amount_sats": 100000,
+        "fee_rate_sat_vb": 10,
+        "utxos": [
+            { "txid": "abc123", "vout": 0, "amount_sats": 500000, "confirmations": 3 }
+        ]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/btc/payout")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&btc_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 2. Lightning BOLT-11 payment with idempotency key
+    let ln_invoice = format!("lnbc2500u1{}", "p".repeat(104));
+    let ln_payload = serde_json::json!({
+        "debit_account_id": sender,
+        "settlement_escrow_id": escrow,
+        "invoice": ln_invoice,
+        "idempotency_key": "ln-pay-42"
+    });
+    let ln_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/lightning/pay")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&ln_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ln_resp.status(), StatusCode::CREATED);
+    assert!(ledger.verify_ledger_invariants());
+}

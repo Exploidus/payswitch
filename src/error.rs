@@ -27,6 +27,15 @@ pub enum PaySwitchError {
     #[error("Transfer already committed or canceled: {0}")]
     InvalidTransferState(Uuid),
 
+    #[error("Invalid settlement address: {0}")]
+    InvalidAddress(String),
+
+    #[error("Invalid Lightning invoice: {0}")]
+    InvalidInvoice(String),
+
+    #[error("Invalid rail request: {0}")]
+    InvalidRailRequest(String),
+
     #[error("Internal engine error: {0}")]
     Internal(String),
 }

@@ -78,6 +78,7 @@ pub struct Transfer {
 pub struct Ledger {
     accounts: RwLock<HashMap<Uuid, Account>>,
     transfers: RwLock<HashMap<Uuid, Transfer>>,
+    idempotency_index: RwLock<HashMap<String, Uuid>>,
     latest_hash: RwLock<[u8; 32]>,
 }
 
@@ -86,6 +87,7 @@ impl Ledger {
         Self {
             accounts: RwLock::new(HashMap::new()),
             transfers: RwLock::new(HashMap::new()),
+            idempotency_index: RwLock::new(HashMap::new()),
             latest_hash: RwLock::new([0u8; 32]),
         }
     }
@@ -221,6 +223,148 @@ impl Ledger {
         self.transfers.write().insert(transfer_id, transfer.clone());
 
         Ok(transfer)
+    }
+
+    pub fn execute_transfer_idempotent(
+        &self,
+        idempotency_key: &str,
+        debit_account_id: Uuid,
+        credit_account_id: Uuid,
+        amount: Amount,
+        currency: Currency,
+    ) -> Result<Transfer, PaySwitchError> {
+        if let Some(existing_id) = self.idempotency_index.read().get(idempotency_key).copied() {
+            if let Some(existing) = self.transfers.read().get(&existing_id).cloned() {
+                return Ok(existing);
+            }
+        }
+        let transfer = self.execute_transfer(debit_account_id, credit_account_id, amount, currency)?;
+        self.idempotency_index
+            .write()
+            .insert(idempotency_key.to_string(), transfer.id);
+        Ok(transfer)
+    }
+
+    pub fn reserve_hold(
+        &self,
+        debit_account_id: Uuid,
+        credit_account_id: Uuid,
+        amount: Amount,
+        currency: Currency,
+    ) -> Result<Transfer, PaySwitchError> {
+        if debit_account_id == credit_account_id {
+            return Err(PaySwitchError::IdenticalAccounts(debit_account_id));
+        }
+
+        let mut accounts = self.accounts.write();
+        {
+            let credit = accounts
+                .get(&credit_account_id)
+                .ok_or(PaySwitchError::AccountNotFound(credit_account_id))?;
+            if !credit.is_active {
+                return Err(PaySwitchError::AccountSuspended(credit_account_id));
+            }
+            if credit.currency != currency {
+                return Err(PaySwitchError::CurrencyMismatch(
+                    credit.currency.to_string(),
+                    currency.to_string(),
+                ));
+            }
+        }
+
+        let debit = accounts
+            .get_mut(&debit_account_id)
+            .ok_or(PaySwitchError::AccountNotFound(debit_account_id))?;
+        if !debit.is_active {
+            return Err(PaySwitchError::AccountSuspended(debit_account_id));
+        }
+        if debit.currency != currency {
+            return Err(PaySwitchError::CurrencyMismatch(
+                debit.currency.to_string(),
+                currency.to_string(),
+            ));
+        }
+        let avail = debit.available_balance().0;
+        if avail < amount.0 {
+            return Err(PaySwitchError::InsufficientFunds(
+                debit_account_id,
+                amount.0,
+                avail,
+            ));
+        }
+        debit.pending_hold.0 += amount.0;
+
+        let transfer = Transfer {
+            id: Uuid::new_v4(),
+            debit_account_id,
+            credit_account_id,
+            amount,
+            currency,
+            status: TransferStatus::Pending,
+            timestamp: Utc::now(),
+            previous_entry_hash: [0u8; 32],
+            entry_hash: [0u8; 32],
+        };
+        self.transfers.write().insert(transfer.id, transfer.clone());
+        Ok(transfer)
+    }
+
+    pub fn commit_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
+        let mut transfers = self.transfers.write();
+        let tr = transfers
+            .get_mut(&transfer_id)
+            .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
+        if tr.status != TransferStatus::Pending {
+            return Err(PaySwitchError::InvalidTransferState(transfer_id));
+        }
+
+        let mut accounts = self.accounts.write();
+        {
+            let debit = accounts
+                .get_mut(&tr.debit_account_id)
+                .ok_or(PaySwitchError::AccountNotFound(tr.debit_account_id))?;
+            debit.pending_hold.0 = debit.pending_hold.0.saturating_sub(tr.amount.0);
+            debit.settled_balance.0 -= tr.amount.0;
+        }
+        {
+            let credit = accounts
+                .get_mut(&tr.credit_account_id)
+                .ok_or(PaySwitchError::AccountNotFound(tr.credit_account_id))?;
+            credit.settled_balance.0 += tr.amount.0;
+        }
+
+        let mut latest_hash_lock = self.latest_hash.write();
+        let prev_hash = *latest_hash_lock;
+        let mut hasher = Sha256::new();
+        hasher.update(&prev_hash);
+        hasher.update(tr.id.as_bytes());
+        hasher.update(tr.debit_account_id.as_bytes());
+        hasher.update(tr.credit_account_id.as_bytes());
+        hasher.update(&tr.amount.0.to_be_bytes());
+        hasher.update(&(tr.currency as u8).to_be_bytes());
+        let entry_hash: [u8; 32] = hasher.finalize().into();
+        *latest_hash_lock = entry_hash;
+
+        tr.status = TransferStatus::Committed;
+        tr.previous_entry_hash = prev_hash;
+        tr.entry_hash = entry_hash;
+        Ok(tr.clone())
+    }
+
+    pub fn void_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
+        let mut transfers = self.transfers.write();
+        let tr = transfers
+            .get_mut(&transfer_id)
+            .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
+        if tr.status != TransferStatus::Pending {
+            return Err(PaySwitchError::InvalidTransferState(transfer_id));
+        }
+        let mut accounts = self.accounts.write();
+        if let Some(debit) = accounts.get_mut(&tr.debit_account_id) {
+            debit.pending_hold.0 = debit.pending_hold.0.saturating_sub(tr.amount.0);
+        }
+        tr.status = TransferStatus::Voided;
+        Ok(tr.clone())
     }
 
     /// Verifies the mathematical double-entry balance across all accounts in the ledger.

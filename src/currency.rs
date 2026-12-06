@@ -9,6 +9,7 @@ pub enum Currency {
     BDT,
     SGD,
     USDC,
+    BTC,
 }
 
 impl Currency {
@@ -17,6 +18,7 @@ impl Currency {
         match self {
             Currency::USD | Currency::EUR | Currency::GBP | Currency::BDT | Currency::SGD => 2,
             Currency::USDC => 6,
+            Currency::BTC => 8,
         }
     }
 

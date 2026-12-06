@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: PaySwitch
+message: "If you use PaySwitch in your research or software, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Bhuiya
+    given-names: Rahad
+    email: rahadbhuiya2021@gmail.com
+repository-code: "https://github.com/Exploidus/payswitch"
+url: "https://github.com/Exploidus/payswitch"
+abstract: "Deterministic, sub-millisecond cross-border financial switching and double-entry settlement engine in Rust with fiat, ISO 20022, Bitcoin L1, and Lightning Network adapters."
+keywords:
+  - fintech
+  - payment-gateway
+  - double-entry-ledger
+  - bitcoin
+  - lightning-network
+  - iso20022
+  - rust
+license: AGPL-3.0-or-later
+version: "0.1.0"

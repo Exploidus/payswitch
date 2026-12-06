@@ -1,62 +1,39 @@
-# PaySwitch Architecture & Invariants Specification
+# PaySwitch Architecture
 
-## 1. System Abstract
+## 1. Ledger (`src/ledger.rs`)
 
-PaySwitch is a deterministic, low-latency financial switching and gross settlement engine designed for sovereign cross-border settlement in emerging economies. The engine addresses structural inefficiencies in traditional correspondent banking:
+All monetary values are stored in `Amount(pub u128)` atomic units (`Currency::precision()`):
 
-1. Settlement Delays (3-5 days in SWIFT reduced to sub-millisecond local execution).
-2. Correspondent Fee Churn (3-7% reduced to predictable sub-percent basis points).
-3. Reconciliation Drift (Float loss eliminated through integer-only double-entry invariants).
+- `USD`, `EUR`, `GBP`, `BDT`, `SGD`: `2` (cents/paisa)
+- `USDC`: `6`
+- `BTC`: `8` (satoshis)
 
----
+Accounts are classified as `Asset`, `SettlementEscrow`, `Liability`, or `Equity`. Transfers require matching currencies on both legs, active accounts, and `available_balance() >= amount` (`settled_balance - pending_hold`).
 
-## 2. Mathematical Double-Entry Invariants
+`verify_ledger_invariants()` checks:
 
-The ledger enforces strict conservation of monetary value across all transactions:
+```
+sum(Asset + SettlementEscrow) == sum(Liability + Equity)
+```
 
-$$\sum \Delta \text{Debits} \equiv \sum \Delta \text{Credits}$$
+Each committed transfer appends a SHA-256 digest chaining `previous_entry_hash`, `id`, `debit_account_id`, `credit_account_id`, `amount`, and `currency`.
 
-For every financial transfer $T$:
+## 2. Two-Phase Holds & Idempotency
 
-$$\text{Balance}_{\text{debit}}(t_1) = \text{Balance}_{\text{debit}}(t_0) - A$$
-$$\text{Balance}_{\text{credit}}(t_1) = \text{Balance}_{\text{credit}}(t_0) + A$$
+- `execute_transfer_idempotent`: maps caller idempotency keys to transfer UUIDs to avoid double-debits on retries.
+- `reserve_hold`: increments `pending_hold` on the debit account and creates a `TransferStatus::Pending` record.
+- `commit_hold`: moves `settled_balance`, clears `pending_hold`, and appends the SHA-256 chain entry.
+- `void_hold`: releases `pending_hold` and marks the transfer `Voided` (used on external rail failure or chain reorg).
 
-Where:
-- $A \in \mathbb{N}^+$ is an integer atomic monetary amount ($A > 0$).
-- Overdraft constraint: $\text{Balance}_{\text{debit}}(t_0) \ge A$.
-- Currency segregation: $\text{Currency}(D) \equiv \text{Currency}(C) \equiv \text{Currency}(T)$.
+## 3. Write-Ahead Log (`src/wal.rs`)
 
-Floating-point representations (IEEE 754) are strictly disallowed across all computational pathways to avoid non-associative rounding errors.
+`WriteAheadLog` frames serialized `WalRecord` entries with a length prefix and CRC32 checksum so state can be replayed on startup.
 
----
+## 4. Rail Adapters (`src/adapters/`)
 
-## 3. Cryptographic Merkle Audit Chaining
-
-Transactions are sequentially hashed into a tamper-evident cryptographic log:
-
-$$H_n = \text{SHA256}(H_{n-1} \parallel \text{TransferID} \parallel \text{DebitID} \parallel \text{CreditID} \parallel \text{Amount} \parallel \text{Currency})$$
-
-Any modification of historical records invalidates all subsequent hashes, providing instant mathematical proof of ledger integrity.
-
----
-
-## 4. Cross-Border FX Settlement Pipeline
-
-The cross-border route engine converts inbound Nostro reserves to domestic merchant receivables:
-
-$$\text{Fee} = \left\lfloor \frac{A_{\text{in}} \cdot \text{bps}}{10000} \right\rfloor$$
-$$\text{Net}_{\text{source}} = A_{\text{in}} - \text{Fee}$$
-$$A_{\text{target}} = \left\lfloor \frac{\text{Net}_{\text{source}} \cdot R_{\text{num}}}{R_{\text{den}}} \right\rfloor$$
-
-All arithmetic is executed using 128-bit unsigned integer operations with saturating and bounded division.
-
----
-
-## 5. Storage Durability (Write-Ahead Log)
-
-Before committing any ledger mutation to memory:
-1. Operation serialized to binary buffer.
-2. 32-bit CRC checksum computed.
-3. Framed record appended to sequential disk WAL:
-   `[Magic: 4 bytes][Length: 4 bytes][CRC32: 4 bytes][Payload bytes]`
-4. Hard disk sync completed before returning success to caller.
+- `iso20022.rs`: `pain.001` / `pacs.008` message builders.
+- `npsb.rs`: domestic clearing payload formatter.
+- `bitcoin.rs`:
+  - `validate_btc_address`: BIP-173/350 Bech32/Bech32m checksum check and Base58 prefix check.
+  - `select_utxos`: confirmed-only UTXO selection, vbyte fee estimate, 546-sat dust absorption.
+  - `parse_bolt11_invoice` & `verify_htlc_preimage`: BOLT-11 HRP amount decoding and SHA-256 preimage check.

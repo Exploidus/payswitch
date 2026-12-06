@@ -1,0 +1,63 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{PaySwitch: Multi-Rail Fiat and Bitcoin Settlement Engine}
+\author{Rahad Bhuiya \\ \texttt{rahadbhuiya2021@gmail.com}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+PaySwitch is a single-node double-entry ledger, write-ahead log (WAL), and settlement router in Rust. It tracks fiat minor units (\texttt{USD}, \texttt{EUR}, \texttt{GBP}, \texttt{BDT}, \texttt{SGD}), \texttt{USDC} ($10^{-6}$), and \texttt{BTC} satoshis ($10^{-8}$) using \texttt{u128} integer arithmetic, with adapters for ISO 20022, NPSB, Bitcoin L1 (Bech32/Bech32m and UTXO selection), and Lightning BOLT-11 invoices. On an 8.2M-iteration Criterion benchmark, single-threaded double-entry transfers with SHA-256 chaining complete in 798.75 ns (median).
+\end{abstract}
+
+\section{Ledger and Accounting}
+All monetary values use \texttt{Amount(pub u128)} scaled by \texttt{Currency::precision()}: 2 for fiat, 6 for \texttt{USDC}, and 8 for \texttt{BTC}. No floating-point types are used in balances, fees, or FX conversion.
+
+Accounts are typed as \texttt{Asset}, \texttt{SettlementEscrow}, \texttt{Liability}, or \texttt{Equity}. Direct transfers enforce matching currencies, active status, and \texttt{available\_balance() >= amount}:
+\begin{equation}
+  \sum_{a \in \text{Asset} \cup \text{Escrow}} \text{settled}(a) = \sum_{b \in \text{Liability} \cup \text{Equity}} \text{settled}(b)
+\end{equation}
+Committed transfers extend a SHA-256 chain:
+\begin{equation}
+  H_i = \text{SHA256}(H_{i-1} \parallel \text{id}_i \parallel \text{debit}_i \parallel \text{credit}_i \parallel \text{amount}_i \parallel \text{currency}_i)
+\end{equation}
+State mutations can be appended to a CRC32-framed WAL (\texttt{src/wal.rs}) for crash recovery.
+
+\section{Idempotency and Pending Holds}
+To handle retries and asynchronous external finality:
+\begin{itemize}
+  \item \texttt{execute\_transfer\_idempotent} maps idempotency keys to transfer UUIDs and returns existing committed transfers on retry.
+  \item \texttt{reserve\_hold} increases \texttt{pending\_hold} and creates a \texttt{TransferStatus::Pending} entry.
+  \item \texttt{commit\_hold} settles balances and appends $H_i$ once finality is reached.
+  \item \texttt{void\_hold} releases \texttt{pending\_hold} on timeout or Bitcoin chain reorganization.
+\end{itemize}
+
+\section{Adapters and HTTP API}
+The \texttt{src/adapters/} module includes ISO 20022 (\texttt{pain.001}/\texttt{pacs.008}), NPSB formatting, \texttt{BitcoinOnChainAdapter} (BIP-173/350 Bech32/Bech32m validation, Base58 check, and UTXO selection with 546-sat dust absorption), and \texttt{LightningAdapter} (BOLT-11 HRP amount parsing and SHA-256 HTLC preimage check). The Axum server (\texttt{src/server.rs}) exposes \texttt{/api/v1/transfers}, \texttt{/api/v1/settlements/cross-border}, \texttt{/api/v1/btc/payout}, and \texttt{/api/v1/lightning/pay}.
+
+\section{Benchmark}
+Measured with Criterion 0.5 (release profile, Windows x86\_64, 100 samples, 8.2M iterations):
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccc}
+\toprule
+\textbf{Benchmark} & \textbf{Lower} & \textbf{Median} & \textbf{Upper} \\
+\midrule
+\texttt{ledger\_transfer\_throughput} & 504.09 ns & 798.75 ns & 1.4211 $\mu$s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limits}
+PaySwitch currently runs as a single-node in-memory \texttt{RwLock<HashMap>} ledger with local WAL persistence. Live \texttt{bitcoind} RPC broadcasting, LND gRPC signing, and multi-node replication are not part of the core crate.
+
+\end{document}
