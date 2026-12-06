@@ -165,7 +165,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 async fn health_handler() -> impl IntoResponse {
     Json(ApiResponse::ok(HealthStatus {
         status: "OPERATIONAL",
-        version: "0.1.0",
+        version: "0.2.0",
         timestamp: chrono::Utc::now(),
     }))
 }
