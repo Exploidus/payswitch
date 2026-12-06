@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Rahad Bhuiya (Exploidus Labs) <rahadbhuiya2021@gmail.com>
 // Licensed under the GNU AGPL-3.0-or-later with Dual Commercial Licensing terms.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use axum::{
     extract::{Path, State},
@@ -14,6 +15,12 @@ use uuid::Uuid;
 
 use crate::adapters::bitcoin::{
     BitcoinOnChainAdapter, BtcNetwork, BtcUtxo, LightningAdapter, RailAdapter, SelectedBtcPlan,
+};
+use crate::adapters::instant_mfs::{InstantMfsAdapter, InstantRail, InstantWebhookEvent};
+use crate::adapters::iso20022::{Camt053BankStatement, Pacs008CreditTransfer};
+use crate::adapters::iso8583::Iso8583Message;
+use crate::adapters::stablecoin::{
+    validate_evm_address, validate_solana_address, StablecoinAdapter, StablecoinChain,
 };
 use crate::compliance::ComplianceEngine;
 use crate::currency::Currency;
@@ -145,6 +152,12 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/settlements/cross-border", post(cross_border_handler))
         .route("/api/v1/btc/payout", post(btc_payout_handler))
         .route("/api/v1/lightning/pay", post(lightning_pay_handler))
+        .route("/api/v1/iso8583/pack", post(iso8583_pack_handler))
+        .route("/api/v1/iso8583/unpack", post(iso8583_unpack_handler))
+        .route("/api/v1/iso20022/pacs008", post(iso20022_pacs008_handler))
+        .route("/api/v1/iso20022/camt053", post(iso20022_camt053_handler))
+        .route("/api/v1/mfs/webhook/verify", post(mfs_webhook_verify_handler))
+        .route("/api/v1/stablecoin/payout", post(stablecoin_payout_handler))
         .route("/api/v1/audit/tip", get(get_audit_tip_handler))
         .with_state(state)
 }
@@ -349,6 +362,175 @@ async fn lightning_pay_handler(
                     transfer,
                     amount_sats,
                     rail: adapter.rail_name(),
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Iso8583PackRequest {
+    pub mti: String,
+    pub fields: BTreeMap<u8, String>,
+}
+
+#[derive(Serialize)]
+pub struct Iso8583PackResponse {
+    pub bitmap_hex: String,
+    pub frame_hex: String,
+}
+
+#[derive(Deserialize)]
+pub struct Iso8583UnpackRequest {
+    pub frame_hex: String,
+}
+
+#[derive(Serialize)]
+pub struct Iso20022XmlResponse {
+    pub xml: String,
+}
+
+#[derive(Deserialize)]
+pub struct MfsWebhookVerifyRequest {
+    pub rail: InstantRail,
+    pub secret: String,
+    pub signature_hex: String,
+    pub raw_payload: String,
+}
+
+#[derive(Deserialize)]
+pub struct StablecoinPayoutRequest {
+    pub debit_account_id: Uuid,
+    pub settlement_escrow_id: Uuid,
+    pub chain: StablecoinChain,
+    pub to_address: String,
+    pub amount_micros: u128,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct StablecoinPayoutResponse {
+    pub transfer: Transfer,
+    pub rail: &'static str,
+    pub to_address: String,
+}
+
+async fn iso8583_pack_handler(Json(req): Json<Iso8583PackRequest>) -> impl IntoResponse {
+    let mut msg = match Iso8583Message::new(req.mti) {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    };
+    for (bit, val) in req.fields {
+        if let Err(e) = msg.set_field(bit, val) {
+            return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string())));
+        }
+    }
+    let bitmap_hex = format!("{:016X}", msg.primary_bitmap());
+    let frame_hex: String = msg.pack().iter().map(|b| format!("{:02x}", b)).collect();
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(Iso8583PackResponse {
+            bitmap_hex,
+            frame_hex,
+        })),
+    )
+}
+
+async fn iso8583_unpack_handler(Json(req): Json<Iso8583UnpackRequest>) -> impl IntoResponse {
+    let hex_clean = req.frame_hex.trim();
+    if hex_clean.len() % 2 != 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiResponse::err("odd-length hex frame")),
+        );
+    }
+    let mut bytes = Vec::with_capacity(hex_clean.len() / 2);
+    for i in (0..hex_clean.len()).step_by(2) {
+        match u8::from_str_radix(&hex_clean[i..i + 2], 16) {
+            Ok(b) => bytes.push(b),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiResponse::err("invalid hex character in frame")),
+                )
+            }
+        }
+    }
+    match Iso8583Message::unpack(&bytes) {
+        Ok(msg) => (StatusCode::OK, Json(ApiResponse::ok(msg))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    }
+}
+
+async fn iso20022_pacs008_handler(Json(msg): Json<Pacs008CreditTransfer>) -> impl IntoResponse {
+    if let Err(e) = msg.validate() {
+        return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string())));
+    }
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(Iso20022XmlResponse { xml: msg.to_xml() })),
+    )
+}
+
+async fn iso20022_camt053_handler(Json(stmt): Json<Camt053BankStatement>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(Iso20022XmlResponse {
+            xml: stmt.to_xml(),
+        })),
+    )
+}
+
+async fn mfs_webhook_verify_handler(
+    Json(req): Json<MfsWebhookVerifyRequest>,
+) -> impl IntoResponse {
+    let adapter = InstantMfsAdapter::new(req.rail, req.secret.into_bytes());
+    match adapter.verify_and_parse_webhook(req.raw_payload.as_bytes(), &req.signature_hex) {
+        Ok(ev) => (StatusCode::OK, Json(ApiResponse::<InstantWebhookEvent>::ok(ev))),
+        Err(e) => (StatusCode::UNAUTHORIZED, Json(ApiResponse::err(e.to_string()))),
+    }
+}
+
+async fn stablecoin_payout_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StablecoinPayoutRequest>,
+) -> impl IntoResponse {
+    let addr_ok = match req.chain {
+        StablecoinChain::Solana => validate_solana_address(&req.to_address),
+        _ => validate_evm_address(&req.to_address),
+    };
+    if let Err(e) = addr_ok {
+        return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string())));
+    }
+    let adapter = StablecoinAdapter::new(req.chain, 12);
+    let res = if let Some(ref key) = req.idempotency_key {
+        state.ledger.execute_transfer_idempotent(
+            key,
+            req.debit_account_id,
+            req.settlement_escrow_id,
+            Amount(req.amount_micros),
+            Currency::USDC,
+        )
+    } else {
+        state.ledger.execute_transfer(
+            req.debit_account_id,
+            req.settlement_escrow_id,
+            Amount(req.amount_micros),
+            Currency::USDC,
+        )
+    };
+    match res {
+        Ok(transfer) => {
+            if let Some(ref wal) = state.wal {
+                let _ = wal.append(&WalRecord::Transfer(transfer.clone()));
+            }
+            (
+                StatusCode::CREATED,
+                Json(ApiResponse::ok(StablecoinPayoutResponse {
+                    transfer,
+                    rail: adapter.rail_name(),
+                    to_address: req.to_address,
                 })),
             )
         }

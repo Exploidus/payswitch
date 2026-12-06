@@ -139,3 +139,105 @@ fn test_stablecoin_and_btc_lnd_rpc_builders() {
     let lnd = build_lnd_pay_payload("lnbc1...", 500);
     assert_eq!(lnd["fee_limit"]["fixed"], "500");
 }
+
+#[tokio::test]
+async fn test_live_rpc_and_iso8583_tcp_transports() {
+    use axum::{extract::Json as AxumJson, http::HeaderMap, routing::post, Router};
+    use payswitch::adapters::transport::{
+        BitcoindRpcClient, EvmJsonRpcClient, Iso8583TcpClient, LndRestClient,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Local mock HTTP server for bitcoind, LND, and EVM JSON-RPC
+    let mock_router = Router::new()
+        .route(
+            "/btc",
+            post(|AxumJson(body): AxumJson<serde_json::Value>| async move {
+                AxumJson(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": { "chain": "regtest", "blocks": 101 },
+                    "error": null
+                }))
+            }),
+        )
+        .route(
+            "/lnd/v1/channels/transactions",
+            post(|headers: HeaderMap, AxumJson(body): AxumJson<serde_json::Value>| async move {
+                let mac = headers
+                    .get("Grpc-Metadata-macaroon")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                AxumJson(json!({
+                    "macaroon_ok": mac == "deadbeef",
+                    "payment_request": body["payment_request"],
+                    "payment_error": ""
+                }))
+            }),
+        )
+        .route(
+            "/evm",
+            post(|AxumJson(body): AxumJson<serde_json::Value>| async move {
+                AxumJson(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": { "status": "0x1", "blockNumber": "0x10" }
+                }))
+            }),
+        );
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(http_listener, mock_router).await.unwrap();
+    });
+
+    let btc = BitcoindRpcClient::new(
+        format!("http://{}/btc", http_addr),
+        Some("rpcuser".into()),
+        Some("rpcpass".into()),
+    );
+    let btc_res = btc.call("getblockchaininfo", json!([]), 7).await.unwrap();
+    assert_eq!(btc_res["result"]["chain"], "regtest");
+
+    let lnd = LndRestClient::new(format!("http://{}/lnd", http_addr), "deadbeef");
+    let lnd_res = lnd.pay_invoice("lnbc100u1p...", 250).await.unwrap();
+    assert_eq!(lnd_res["macaroon_ok"], true);
+
+    let evm = EvmJsonRpcClient::new(format!("http://{}/evm", http_addr));
+    let evm_res = evm.get_transaction_receipt("0xabc").await.unwrap();
+    assert_eq!(evm_res["result"]["status"], "0x1");
+
+    // 2. Local ISO 8583 TCP length-prefixed responder
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = tcp_listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 2];
+        sock.read_exact(&mut len_buf).await.unwrap();
+        let req_len = u16::from_be_bytes(len_buf) as usize;
+        let mut req_buf = vec![0u8; req_len];
+        sock.read_exact(&mut req_buf).await.unwrap();
+
+        let req_msg = Iso8583Message::unpack(&req_buf).unwrap();
+        let mut resp_msg = Iso8583Message::new("0210").unwrap();
+        resp_msg
+            .set_field(11, req_msg.get_field(11).unwrap_or("000000"))
+            .unwrap();
+        resp_msg.set_field(39, "00").unwrap();
+        let resp_bytes = resp_msg.pack();
+        let resp_len = (resp_bytes.len() as u16).to_be_bytes();
+        sock.write_all(&resp_len).await.unwrap();
+        sock.write_all(&resp_bytes).await.unwrap();
+    });
+
+    let mut req = Iso8583Message::new("0200").unwrap();
+    req.set_field(11, "654321").unwrap();
+    let resp = Iso8583TcpClient::exchange(&tcp_addr.to_string(), &req)
+        .await
+        .unwrap();
+    assert_eq!(resp.mti, "0210");
+    assert_eq!(resp.get_field(39), Some("00"));
+    assert_eq!(resp.get_field(11), Some("654321"));
+}
