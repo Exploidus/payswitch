@@ -89,4 +89,56 @@ impl Pacs008CreditTransfer {
         }
         Ok(())
     }
+
+    pub fn to_xml(&self) -> String {
+        format!(
+            "<Document><FIToFICstmrCdtTrf><GrpHdr><MsgId>{}</MsgId></GrpHdr>\
+             <CdtTrfTxInf><PmtId><EndToEndId>{}</EndToEndId></PmtId>\
+             <IntrBkSttlmAmt Ccy=\"{}\">{}</IntrBkSttlmAmt>\
+             <InstgAgt><FinInstnId><BICFI>{}</BICFI></FinInstnId></InstgAgt>\
+             <CdtrAgt><FinInstnId><BICFI>{}</BICFI></FinInstnId></CdtrAgt>\
+             </CdtTrfTxInf></FIToFICstmrCdtTrf></Document>",
+            self.message_id,
+            self.end_to_end_id,
+            self.currency,
+            self.instructed_amount.0,
+            self.instructing_bic,
+            self.creditor_bic
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Camt053StatementEntry {
+    pub transfer_id: Uuid,
+    pub amount: Amount,
+    pub is_credit: bool,
+    pub booking_time: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Camt053BankStatement {
+    pub statement_id: String,
+    pub account_iban: String,
+    pub currency: Currency,
+    pub closing_balance: Amount,
+    pub entries: Vec<Camt053StatementEntry>,
+}
+
+impl Camt053BankStatement {
+    pub fn to_xml(&self) -> String {
+        let mut ntry = String::new();
+        for e in &self.entries {
+            let cdt_dbt = if e.is_credit { "CRDT" } else { "DBIT" };
+            ntry.push_str(&format!(
+                "<Ntry><Amt Ccy=\"{}\">{}</Amt><CdtDbtInd>{}</CdtDbtInd><NtryRef>{}</NtryRef></Ntry>",
+                self.currency, e.amount.0, cdt_dbt, e.transfer_id
+            ));
+        }
+        format!(
+            "<Document><BkToCstmrStmt><Stmt><Id>{}</Id><Acct><Id><IBAN>{}</IBAN></Id></Acct>\
+             <Bal><Amt Ccy=\"{}\">{}</Amt></Bal>{}</Stmt></BkToCstmrStmt></Document>",
+            self.statement_id, self.account_iban, self.currency, self.closing_balance.0, ntry
+        )
+    }
 }
