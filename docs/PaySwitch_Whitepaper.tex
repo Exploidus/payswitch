@@ -5,59 +5,134 @@
 \usepackage{booktabs}
 \usepackage{hyperref}
 \usepackage{geometry}
-\geometry{margin=1in}
+\geometry{margin=0.95in}
 
-\title{PaySwitch: Multi-Rail Fiat and Bitcoin Settlement Engine}
-\author{Rahad Bhuiya \\ \texttt{rahadbhuiya2021@gmail.com}}
-\date{December 2026}
+\title{PaySwitch: Deterministic Multi-Rail Financial Switching and Double-Entry Settlement Engine}
+\author{Rahad Bhuiya \\ \texttt{rahadbhuiya2021@gmail.com} \\ DOI: \href{https://doi.org/10.5281/zenodo.24886518}{10.5281/zenodo.24886518}}
+\date{December 2026 (v0.2.0)}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-PaySwitch is a single-node double-entry ledger, write-ahead log (WAL), and settlement router in Rust. It tracks fiat minor units (\texttt{USD}, \texttt{EUR}, \texttt{GBP}, \texttt{BDT}, \texttt{SGD}), \texttt{USDC} ($10^{-6}$), and \texttt{BTC} satoshis ($10^{-8}$) using \texttt{u128} integer arithmetic, with adapters for ISO 20022, NPSB, Bitcoin L1 (Bech32/Bech32m and UTXO selection), and Lightning BOLT-11 invoices. On an 8.2M-iteration Criterion benchmark, single-threaded double-entry transfers with SHA-256 chaining complete in 798.75 ns (median).
+PaySwitch is a single-node double-entry settlement ledger, write-ahead log (WAL), compliance engine, and multi-rail payment switching system written in Rust. All monetary quantities are represented as exact \texttt{u128} integer minor units (\texttt{USD}, \texttt{EUR}, \texttt{GBP}, \texttt{BDT}, \texttt{SGD} at $10^{-2}$, \texttt{USDC} at $10^{-6}$, and \texttt{BTC} satoshis at $10^{-8}$), eliminating floating-point rounding drift across ledger accounting, fee basis points, and cross-border FX conversion. The engine enforces strict double-entry balance conservation, currency segregation, idempotent retries, two-phase pending holds for asynchronous finality, and SHA-256 hash chaining across every committed transfer. On top of the core ledger, PaySwitch provides protocol adapters and async transport clients for ISO 8583 card switching, ISO 20022 banking (\texttt{pacs.008}/\texttt{pacs.002}/\texttt{camt.053}), Bangladesh domestic clearing (NPSB/BEFTN/RTGS/Binimoy), instant/mobile money webhooks (UPI, Pix, bKash, Nagad, M-Pesa, FedNow), Bitcoin L1, Lightning BOLT-11, and EVM/Solana \texttt{USDC}. In Criterion 0.5 release benchmarks (7.1M iterations, Windows x86\_64), single-threaded double-entry transfers with SHA-256 chaining complete in 908.44~ns (point estimate), and all 22 integration tests across 6 suites pass.
 \end{abstract}
 
-\section{Ledger and Accounting}
-All monetary values use \texttt{Amount(pub u128)} scaled by \texttt{Currency::precision()}: 2 for fiat, 6 for \texttt{USDC}, and 8 for \texttt{BTC}. No floating-point types are used in balances, fees, or FX conversion.
+\section{System Architecture and Trust Boundaries}
+PaySwitch is structured as a modular Rust crate (\texttt{payswitch v0.2.0}, licensed under \texttt{AGPL-3.0-or-later}) exposing both a library API (\texttt{src/lib.rs}) and an Axum HTTP service (\texttt{src/server.rs}). Figure~1 summarizes the internal request flow:
+\begin{enumerate}
+  \item \textbf{API Ingress (\texttt{src/server.rs}):} Axum JSON handlers validate request payloads, enforce idempotency keys, and invoke rail-specific adapters before mutating ledger state.
+  \item \textbf{Compliance Engine (\texttt{src/compliance.rs}):} Screens entities against sanctions lists and evaluates per-transaction and rolling velocity thresholds before settlement.
+  \item \textbf{Core Ledger (\texttt{src/ledger.rs}):} Executes atomic double-entry state transitions under an in-memory \texttt{RwLock} and extends the SHA-256 Merkle audit chain.
+  \item \textbf{Write-Ahead Log (\texttt{src/wal.rs}):} Persists CRC32-checksummed binary records (\texttt{CreateAccount}, \texttt{CreditInbound}, \texttt{Transfer}) to disk for crash recovery.
+  \item \textbf{FX Router \& Rail Adapters (\texttt{src/router.rs}, \texttt{src/adapters/}):} Computes integer FX conversions and constructs/verifies wire-level protocol frames and RPC payloads.
+\end{enumerate}
 
-Accounts are typed as \texttt{Asset}, \texttt{SettlementEscrow}, \texttt{Liability}, or \texttt{Equity}. Direct transfers enforce matching currencies, active status, and \texttt{available\_balance() >= amount}:
-\begin{equation}
-  \sum_{a \in \text{Asset} \cup \text{Escrow}} \text{settled}(a) = \sum_{b \in \text{Liability} \cup \text{Equity}} \text{settled}(b)
-\end{equation}
-Committed transfers extend a SHA-256 chain:
-\begin{equation}
-  H_i = \text{SHA256}(H_{i-1} \parallel \text{id}_i \parallel \text{debit}_i \parallel \text{credit}_i \parallel \text{amount}_i \parallel \text{currency}_i)
-\end{equation}
-State mutations can be appended to a CRC32-framed WAL (\texttt{src/wal.rs}) for crash recovery.
+\section{Deterministic Double-Entry Ledger}
+\subsection{Integer Representation and Currency Segregation}
+Floating-point types (\texttt{f32}/\texttt{f64}) cannot represent base-10 fractions exactly and introduce cumulative rounding errors in financial reconciliation. PaySwitch models all amounts as \texttt{Amount(pub u128)} scaled by \texttt{Currency::precision()}: 2 decimal places for fiat (\texttt{USD}, \texttt{EUR}, \texttt{GBP}, \texttt{BDT}, \texttt{SGD}), 6 for \texttt{USDC}, and 8 for \texttt{BTC} satoshis. Cross-currency direct transfers are rejected with \texttt{PaySwitchError::CurrencyMismatch}; currency conversion is permitted only through explicit FX routing accounts.
 
-\section{Idempotency and Pending Holds}
-To handle retries and asynchronous external finality:
+\subsection{Account Types and Balance Conservation}
+Each account holds an ID (\texttt{Uuid}), an \texttt{AccountType} (\texttt{Asset}, \texttt{SettlementEscrow}, \texttt{Liability}, or \texttt{Equity}), a \texttt{Currency}, a settled balance, and a \texttt{pending\_hold} balance. Available spendable funds are defined as $\text{available} = \text{settled} - \text{pending\_hold}$. Every direct transfer verifies active account status, matching currency, and $\text{available} \ge \text{amount}$ (overdraft prevention). Across the entire ledger, PaySwitch preserves the global accounting invariant:
+\begin{equation}
+  \sum_{a \in \text{Asset} \cup \text{SettlementEscrow}} \text{settled}(a) = \sum_{b \in \text{Liability} \cup \text{Equity}} \text{settled}(b)
+\end{equation}
+
+\subsection{Cryptographic Merkle Audit Chain}
+Every committed transfer extends a tamper-evident SHA-256 hash chain whose current root tip can be queried at \texttt{GET /api/v1/audit/tip}:
+\begin{equation}
+  H_i = \text{SHA256}\!\left(H_{i-1} \parallel \text{id}_i \parallel \text{debit}_i \parallel \text{credit}_i \parallel \text{amount}_i \parallel \text{currency}_i\right)
+\end{equation}
+Modifying any historical transfer amount, account identifier, or ordering invalidates all subsequent hashes $H_j$ ($j \ge i$).
+
+\section{Write-Ahead Log and Crash Recovery}
+To provide durability across process restarts without an external database engine, \texttt{src/wal.rs} implements an append-only binary log protected by a \texttt{parking\_lot::Mutex<BufWriter<File>>}. The file begins with a 6-byte header consisting of the 4-byte magic \texttt{PSWL} and a 2-byte little-endian format version (\texttt{WAL\_VERSION = 1}). Each appended record is framed with a length prefix and a \texttt{crc32fast} checksum over the serialized \texttt{WalRecord} payload:
 \begin{itemize}
-  \item \texttt{execute\_transfer\_idempotent} maps idempotency keys to transfer UUIDs and returns existing committed transfers on retry.
-  \item \texttt{reserve\_hold} increases \texttt{pending\_hold} and creates a \texttt{TransferStatus::Pending} entry.
-  \item \texttt{commit\_hold} settles balances and appends $H_i$ once finality is reached.
-  \item \texttt{void\_hold} releases \texttt{pending\_hold} on timeout or Bitcoin chain reorganization.
+  \item \texttt{WalRecord::CreateAccount \{ id, account\_type, currency \}}
+  \item \texttt{WalRecord::CreditInbound \{ account\_id, amount, currency \}}
+  \item \texttt{WalRecord::Transfer(Transfer)}
+\end{itemize}
+On startup recovery, the WAL reader verifies the magic header and validates every record's CRC32 checksum before replaying state mutations sequentially into a fresh \texttt{Ledger}.
+
+\section{Idempotency and Two-Phase Pending Holds}
+Distributed payment callers frequently retry timed-out HTTP requests, while blockchain rails experience delayed finality or chain reorganizations. PaySwitch addresses both failure modes deterministically:
+\begin{itemize}
+  \item \textbf{Idempotent Execution:} \texttt{execute\_transfer\_idempotent} associates a caller-supplied string key with a transfer \texttt{Uuid}. Repeated requests with the same key return the original committed \texttt{Transfer} without double-debiting.
+  \item \textbf{Two-Phase Hold/Commit/Void:} \texttt{reserve\_hold} increments the source account's \texttt{pending\_hold} and records a \texttt{TransferStatus::Pending} entry, immediately reducing \texttt{available\_balance()} without altering settled totals. Once external finality is confirmed (e.g., sufficient Bitcoin confirmations or LND preimage settlement), \texttt{commit\_hold} settles the debit/credit balances and appends $H_i$. If an operation times out or a Bitcoin reorg invalidates an unconfirmed payout, \texttt{void\_hold} releases \texttt{pending\_hold} cleanly.
 \end{itemize}
 
-\section{Adapters and HTTP API}
-The \texttt{src/adapters/} module includes ISO 20022 (\texttt{pain.001}/\texttt{pacs.008}), NPSB formatting, \texttt{BitcoinOnChainAdapter} (BIP-173/350 Bech32/Bech32m validation, Base58 check, and UTXO selection with 546-sat dust absorption), and \texttt{LightningAdapter} (BOLT-11 HRP amount parsing and SHA-256 HTLC preimage check). The Axum server (\texttt{src/server.rs}) exposes \texttt{/api/v1/transfers}, \texttt{/api/v1/settlements/cross-border}, \texttt{/api/v1/btc/payout}, and \texttt{/api/v1/lightning/pay}.
+\section{FX Routing and Compliance Screening}
+\subsection{Integer Cross-Border FX Router}
+\texttt{CrossBorderRoute} (\texttt{src/router.rs}) represents exchange rates as exact rational ratios ($\text{rate\_numerator} / \text{rate\_denominator}$) and platform switching fees in basis points (\texttt{fee\_bps}):
+\begin{equation}
+  \text{fee} = \left\lfloor \frac{\text{source\_amount} \cdot \text{fee\_bps}}{10000} \right\rfloor, \qquad
+  \text{target\_amount} = \left\lfloor \frac{(\text{source\_amount} - \text{fee}) \cdot \text{rate\_numerator}}{\text{rate\_denominator}} \right\rfloor
+\end{equation}
+\texttt{PaymentRouter::route\_cross\_border\_settlement} executes the fee split and cross-currency legs atomically.
 
-\section{Benchmark}
-Measured with Criterion 0.5 (release profile, Windows x86\_64, 100 samples, 8.2M iterations):
+\subsection{Sanctions and AML Velocity Engine}
+\texttt{ComplianceEngine} (\texttt{src/compliance.rs}) enforces configurable \texttt{CompliancePolicy} limits with defaults of \texttt{max\_single\_transaction\_limit = 1\_000\_000} (\$10,000.00), \texttt{daily\_velocity\_limit = 5\_000\_000} (\$50,000.00 per 24h), and \texttt{max\_hourly\_velocity\_count = 50} transactions/hour. Counterparty names are screened against a thread-safe sanctions set, returning \texttt{ScreeningDecision::Approved}, \texttt{FlaggedForManualReview}, or \texttt{Blocked}.
+
+\section{Universal Payment Rail Adapters and Transports}
+Table~1 summarizes the six protocol adapter families implemented under \texttt{src/adapters/}.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{llll}
+\toprule
+\textbf{Module} & \textbf{Protocols / Rails} & \textbf{Key Capabilities} & \textbf{Transport} \\
+\midrule
+\texttt{iso8583.rs} & Card / ATM Switching & 4-digit MTI, 64-bit bitmap \texttt{pack}/\texttt{unpack} & \texttt{Iso8583TcpClient} \\
+\texttt{iso20022.rs} & Global Interbank & \texttt{pacs.008}, \texttt{pacs.002}, \texttt{camt.053} XML & HTTP / XML \\
+\texttt{npsb.rs} & BD Domestic Clearing & NPSB, BEFTN, RTGS, MfsBinimoy & Instruction DTO \\
+\texttt{instant\_mfs.rs} & UPI, Pix, bKash, Nagad, M-Pesa, FedNow & Alias check, constant-time HMAC-SHA256 & Webhook HTTP \\
+\texttt{bitcoin.rs} & Bitcoin L1 \& Lightning & Bech32/m, UTXO (546-sat dust), BOLT-11 & \texttt{BitcoindRpcClient}, \texttt{LndRestClient} \\
+\texttt{stablecoin.rs} & EVM (Eth/Base/Arb) \& Solana \texttt{USDC} & EVM/Base58 check, confirmation proof & \texttt{EvmJsonRpcClient} \\
+\bottomrule
+\end{tabular}
+\caption{Universal payment rail adapters and async transport clients in \texttt{src/adapters/}.}
+\end{table}
+
+All live network clients in \texttt{src/adapters/transport.rs} use \texttt{reqwest} (rustls TLS) for JSON-RPC/REST (\texttt{BitcoindRpcClient} with Basic Auth, \texttt{LndRestClient} with \texttt{Grpc-Metadata-macaroon}, \texttt{EvmJsonRpcClient}) and \texttt{tokio::net::TcpStream} for 2-byte big-endian length-prefixed ISO~8583 framing (\texttt{Iso8583TcpClient}). Webhook verification in \texttt{instant\_mfs.rs} uses constant-time bytewise XOR comparison over HMAC-SHA256 hex digests to prevent timing side channels.
+
+\section{HTTP API Reference}
+The Axum router (\texttt{create\_router} in \texttt{src/server.rs}) exposes 15 endpoints returning uniform \texttt{ApiResponse<T>} JSON envelopes:
+\begin{itemize}
+  \item \textbf{System \& Accounts:} \texttt{GET /health}, \texttt{POST /api/v1/accounts}, \texttt{GET /api/v1/accounts/:id}, \texttt{POST /api/v1/accounts/:id/credit}, \texttt{GET /api/v1/audit/tip}.
+  \item \textbf{Core & FX Settlement:} \texttt{POST /api/v1/transfers}, \texttt{POST /api/v1/settlements/cross-border}.
+  \item \textbf{Crypto Rails:} \texttt{POST /api/v1/btc/payout}, \texttt{POST /api/v1/lightning/pay}, \texttt{POST /api/v1/stablecoin/payout}.
+  \item \textbf{Card, Bank \& MFS Rails:} \texttt{POST /api/v1/iso8583/pack}, \texttt{POST /api/v1/iso8583/unpack}, \texttt{POST /api/v1/iso20022/pacs008}, \texttt{POST /api/v1/iso20022/camt053}, \texttt{POST /api/v1/mfs/webhook/verify}.
+\end{itemize}
+
+\section{Evaluation and Verification}
+\subsection{Criterion Microbenchmark}
+Release-profile throughput was measured using Criterion~0.5 (\texttt{benches/engine\_throughput.rs}) on Windows x86\_64 across 100 samples (7.1M iterations) for \texttt{Ledger::execute\_transfer} with full double-entry validation and SHA-256 audit chaining:
 
 \begin{table}[h]
 \centering
 \begin{tabular}{lccc}
 \toprule
-\textbf{Benchmark} & \textbf{Lower} & \textbf{Median} & \textbf{Upper} \\
+\textbf{Benchmark} & \textbf{Lower Bound} & \textbf{Point Estimate} & \textbf{Upper Bound} \\
 \midrule
-\texttt{ledger\_transfer\_throughput} & 504.09 ns & 798.75 ns & 1.4211 $\mu$s \\
+\texttt{ledger\_transfer\_throughput} & 469.99 ns & 908.44 ns & 1.8782 $\mu$s \\
 \bottomrule
 \end{tabular}
+\caption{Criterion 0.5 release benchmark for single-threaded double-entry transfers.}
 \end{table}
 
-\section{Limits}
-PaySwitch currently runs as a single-node in-memory \texttt{RwLock<HashMap>} ledger with local WAL persistence. Live \texttt{bitcoind} RPC broadcasting, LND gRPC signing, and multi-node replication are not part of the core crate.
+\subsection{Integration Test Coverage}
+All 22 integration tests across 6 suites pass with zero warnings:
+\begin{itemize}
+  \item \texttt{tests/api\_ingress.rs} (4 tests): health, account provisioning, audit tip, BTC/Lightning endpoints, and universal rail endpoints (ISO~8583, ISO~20022, MFS webhook, \texttt{USDC} payout).
+  \item \texttt{tests/bitcoin\_settlement.rs} (4 tests): Bech32/UTXO selection, BOLT-11/HTLC preimage, two-phase hold/commit/reorg-void, satoshi precision, and idempotency.
+  \item \texttt{tests/compliance\_screening.rs} (2 tests): sanctions entity screening and AML velocity/threshold limits.
+  \item \texttt{tests/ledger\_invariants.rs} (6 tests): balance conservation, overdraft prevention, currency segregation, FX router, ISO~20022/NPSB generation, and Merkle chain verification.
+  \item \texttt{tests/universal\_rails.rs} (5 tests): ISO~8583 roundtrip, \texttt{pacs.008}/\texttt{camt.053} XML, MFS HMAC/aliases, stablecoin proofs, and live local HTTP/TCP transport exchange.
+  \item \texttt{tests/wal\_persistence.rs} (1 test): WAL append and crash recovery replay.
+\end{itemize}
+
+\section{Limits and Future Work}
+PaySwitch currently operates as a single-node in-memory \texttt{RwLock<HashMap>} ledger with local append-only WAL persistence. Multi-node consensus replication (e.g., Raft), hardware security module (HSM) key custody, and live production bank/MFS/blockchain connections requiring institutional sandbox or production credentials remain outside the core crate.
 
 \end{document}
