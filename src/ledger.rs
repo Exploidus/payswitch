@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
+use crate::ha::ReplicationFeed;
 use crate::wal::{WalRecord, WriteAheadLog};
 
 /// High-precision non-floating-point monetary value in atomic units (e.g. cents).
@@ -123,11 +124,20 @@ fn compute_entry_hash(
     hasher.finalize().into()
 }
 
-fn journal(wal: Option<&WriteAheadLog>, record: &WalRecord) -> Result<(), PaySwitchError> {
-    match wal {
-        Some(w) => w.append(record),
-        None => Ok(()),
+#[derive(Clone, Copy, Default)]
+struct JournalSink<'a> {
+    wal: Option<&'a WriteAheadLog>,
+    feed: Option<&'a ReplicationFeed>,
+}
+
+fn journal(sink: JournalSink<'_>, record: &WalRecord) -> Result<(), PaySwitchError> {
+    if let Some(w) = sink.wal {
+        w.append(record)?;
     }
+    if let Some(f) = sink.feed {
+        f.publish(record.clone());
+    }
+    Ok(())
 }
 
 fn check_key(key: &str) -> Result<(), PaySwitchError> {
@@ -221,7 +231,7 @@ impl State {
 
     fn do_create_account(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         id: Uuid,
         account_type: AccountType,
         currency: Currency,
@@ -230,7 +240,7 @@ impl State {
             return Err(PaySwitchError::DuplicateAccount(id));
         }
         journal(
-            wal,
+            sink,
             &WalRecord::CreateAccount {
                 id,
                 account_type,
@@ -244,14 +254,14 @@ impl State {
 
     fn do_set_active(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         id: Uuid,
         active: bool,
     ) -> Result<(), PaySwitchError> {
         if !self.accounts.contains_key(&id) {
             return Err(PaySwitchError::AccountNotFound(id));
         }
-        journal(wal, &WalRecord::SetAccountActive { id, active })?;
+        journal(sink, &WalRecord::SetAccountActive { id, active })?;
         if let Some(a) = self.accounts.get_mut(&id) {
             a.is_active = active;
         }
@@ -260,7 +270,7 @@ impl State {
 
     fn do_credit(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         account_id: Uuid,
         amount: Amount,
         currency: Currency,
@@ -293,7 +303,7 @@ impl State {
                 currency,
             },
         };
-        journal(wal, &record)?;
+        journal(sink, &record)?;
 
         if let Some(a) = self.accounts.get_mut(&account_id) {
             a.settled_balance.0 = new_balance;
@@ -314,7 +324,7 @@ impl State {
 
     fn do_transfer(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         debit: Uuid,
         credit: Uuid,
         amount: Amount,
@@ -344,7 +354,7 @@ impl State {
             },
             None => WalRecord::Transfer(transfer.clone()),
         };
-        journal(wal, &record)?;
+        journal(sink, &record)?;
 
         self.apply_committed(&transfer);
         if let Some(k) = key {
@@ -364,7 +374,7 @@ impl State {
 
     fn do_batch(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         debit: Uuid,
         legs: &[(Uuid, Amount)],
         currency: Currency,
@@ -423,7 +433,7 @@ impl State {
             prev = entry_hash;
         }
 
-        journal(wal, &WalRecord::Batch(transfers.clone()))?;
+        journal(sink, &WalRecord::Batch(transfers.clone()))?;
         for t in &transfers {
             self.apply_committed(t);
         }
@@ -432,7 +442,7 @@ impl State {
 
     fn do_hold(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         debit: Uuid,
         credit: Uuid,
         amount: Amount,
@@ -450,14 +460,14 @@ impl State {
             previous_entry_hash: [0u8; 32],
             entry_hash: [0u8; 32],
         };
-        journal(wal, &WalRecord::Hold(transfer.clone()))?;
+        journal(sink, &WalRecord::Hold(transfer.clone()))?;
         self.apply_hold(&transfer);
         Ok(transfer)
     }
 
     fn do_commit(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         transfer_id: Uuid,
     ) -> Result<Transfer, PaySwitchError> {
         let tr = self
@@ -495,7 +505,7 @@ impl State {
             tr.currency,
         );
 
-        journal(wal, &WalRecord::CommitHold { transfer_id })?;
+        journal(sink, &WalRecord::CommitHold { transfer_id })?;
 
         if let Some(d) = self.accounts.get_mut(&tr.debit_account_id) {
             d.pending_hold.0 = d.pending_hold.0.saturating_sub(tr.amount.0);
@@ -521,7 +531,7 @@ impl State {
 
     fn do_void(
         &mut self,
-        wal: Option<&WriteAheadLog>,
+        sink: JournalSink<'_>,
         transfer_id: Uuid,
     ) -> Result<Transfer, PaySwitchError> {
         let tr = self
@@ -533,7 +543,7 @@ impl State {
         }
         let (debit_id, amount) = (tr.debit_account_id, tr.amount);
 
-        journal(wal, &WalRecord::VoidHold { transfer_id })?;
+        journal(sink, &WalRecord::VoidHold { transfer_id })?;
 
         if let Some(d) = self.accounts.get_mut(&debit_id) {
             d.pending_hold.0 = d.pending_hold.0.saturating_sub(amount.0);
@@ -625,6 +635,7 @@ impl State {
 pub struct Ledger {
     state: RwLock<State>,
     wal: RwLock<Option<Arc<WriteAheadLog>>>,
+    replication_feed: RwLock<Option<Arc<ReplicationFeed>>>,
 }
 
 impl Default for Ledger {
@@ -638,6 +649,7 @@ impl Ledger {
         Self {
             state: RwLock::new(State::default()),
             wal: RwLock::new(None),
+            replication_feed: RwLock::new(None),
         }
     }
 
@@ -648,8 +660,14 @@ impl Ledger {
         *self.wal.write() = Some(wal);
     }
 
-    fn current_wal(&self) -> Option<Arc<WriteAheadLog>> {
-        self.wal.read().clone()
+    /// Attaches a primary-to-replica `ReplicationFeed`. Every committed mutation is
+    /// published to the feed after WAL persistence succeeds.
+    pub fn attach_replication_feed(&self, feed: Arc<ReplicationFeed>) {
+        *self.replication_feed.write() = Some(feed);
+    }
+
+    fn current_wal_and_feed(&self) -> (Option<Arc<WriteAheadLog>>, Option<Arc<ReplicationFeed>>) {
+        (self.wal.read().clone(), self.replication_feed.read().clone())
     }
 
     /// Atomically commits a pending hold AND transfers a platform fee under the single ledger lock.
@@ -661,7 +679,7 @@ impl Ledger {
         fee_amount: Amount,
         fee_currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         let mut st = self.state.write();
 
         // 1. Validate hold commit preconditions
@@ -709,12 +727,12 @@ impl Ledger {
 
         // 3. Journal commit first, then fee transfer (if > 0)
         journal(
-            wal.as_deref(),
+            JournalSink { wal: wal.as_deref(), feed: feed.as_deref() },
             &WalRecord::CommitHold {
                 transfer_id: hold_id,
             },
         )?;
-        let committed = st.do_commit(None, hold_id)?;
+        let committed = st.do_commit(JournalSink::default(), hold_id)?;
 
         if fee_amount.0 > 0 {
             let fee_id = Uuid::new_v4();
@@ -738,7 +756,7 @@ impl Ledger {
                 previous_entry_hash: prev,
                 entry_hash,
             };
-            journal(wal.as_deref(), &WalRecord::Transfer(fee_tr.clone()))?;
+            journal(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, &WalRecord::Transfer(fee_tr.clone()))?;
             st.apply_committed(&fee_tr);
         }
 
@@ -753,18 +771,18 @@ impl Ledger {
                 id,
                 account_type,
                 currency,
-            } => st.do_create_account(None, id, account_type, currency),
+            } => st.do_create_account(JournalSink::default(), id, account_type, currency),
             WalRecord::CreditInbound {
                 account_id,
                 amount,
                 currency,
-            } => st.do_credit(None, account_id, amount, currency, None),
+            } => st.do_credit(JournalSink::default(), account_id, amount, currency, None),
             WalRecord::CreditInboundWithKey {
                 key,
                 account_id,
                 amount,
                 currency,
-            } => st.do_credit(None, account_id, amount, currency, Some(key.as_str())),
+            } => st.do_credit(JournalSink::default(), account_id, amount, currency, Some(key.as_str())),
             WalRecord::Transfer(t) => st.restore_transfer(t, None),
             WalRecord::TransferWithKey { key, transfer } => {
                 st.restore_transfer(transfer, Some(key))
@@ -776,9 +794,9 @@ impl Ledger {
                 Ok(())
             }
             WalRecord::Hold(t) => st.restore_hold(t),
-            WalRecord::CommitHold { transfer_id } => st.do_commit(None, transfer_id).map(|_| ()),
-            WalRecord::VoidHold { transfer_id } => st.do_void(None, transfer_id).map(|_| ()),
-            WalRecord::SetAccountActive { id, active } => st.do_set_active(None, id, active),
+            WalRecord::CommitHold { transfer_id } => st.do_commit(JournalSink::default(), transfer_id).map(|_| ()),
+            WalRecord::VoidHold { transfer_id } => st.do_void(JournalSink::default(), transfer_id).map(|_| ()),
+            WalRecord::SetAccountActive { id, active } => st.do_set_active(JournalSink::default(), id, active),
         }
     }
 
@@ -810,16 +828,16 @@ impl Ledger {
         account_type: AccountType,
         currency: Currency,
     ) -> Result<(), PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         self.state
             .write()
-            .do_create_account(wal.as_deref(), id, account_type, currency)
+            .do_create_account(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, id, account_type, currency)
     }
 
     /// Freezes (`false`) or re-activates (`true`) an account.
     pub fn set_account_active(&self, id: Uuid, active: bool) -> Result<(), PaySwitchError> {
-        let wal = self.current_wal();
-        self.state.write().do_set_active(wal.as_deref(), id, active)
+        let (wal, feed) = self.current_wal_and_feed();
+        self.state.write().do_set_active(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, id, active)
     }
 
     /// Fetches an immutable snapshot of an account.
@@ -839,10 +857,10 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<(), PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         self.state
             .write()
-            .do_credit(wal.as_deref(), account_id, amount, currency, None)
+            .do_credit(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, account_id, amount, currency, None)
     }
 
     /// Idempotent deposit. Returns `Ok(true)` when applied, `Ok(false)` when the same key
@@ -855,7 +873,7 @@ impl Ledger {
         currency: Currency,
     ) -> Result<bool, PaySwitchError> {
         check_key(idempotency_key)?;
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         let mut st = self.state.write();
         if let Some(existing) = st.idempotency.get(idempotency_key) {
             return match existing {
@@ -870,7 +888,7 @@ impl Ledger {
             };
         }
         st.do_credit(
-            wal.as_deref(),
+            JournalSink { wal: wal.as_deref(), feed: feed.as_deref() },
             account_id,
             amount,
             currency,
@@ -887,9 +905,9 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         self.state.write().do_transfer(
-            wal.as_deref(),
+            JournalSink { wal: wal.as_deref(), feed: feed.as_deref() },
             debit_account_id,
             credit_account_id,
             amount,
@@ -909,7 +927,7 @@ impl Ledger {
         currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
         check_key(idempotency_key)?;
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         let mut st = self.state.write();
         if let Some(existing) = st.idempotency.get(idempotency_key) {
             return match existing {
@@ -934,7 +952,7 @@ impl Ledger {
             };
         }
         st.do_transfer(
-            wal.as_deref(),
+            JournalSink { wal: wal.as_deref(), feed: feed.as_deref() },
             debit_account_id,
             credit_account_id,
             amount,
@@ -951,10 +969,10 @@ impl Ledger {
         legs: &[(Uuid, Amount)],
         currency: Currency,
     ) -> Result<Vec<Transfer>, PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         self.state
             .write()
-            .do_batch(wal.as_deref(), debit_account_id, legs, currency)
+            .do_batch(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, debit_account_id, legs, currency)
     }
 
     pub fn reserve_hold(
@@ -964,9 +982,9 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         self.state.write().do_hold(
-            wal.as_deref(),
+            JournalSink { wal: wal.as_deref(), feed: feed.as_deref() },
             debit_account_id,
             credit_account_id,
             amount,
@@ -975,13 +993,13 @@ impl Ledger {
     }
 
     pub fn commit_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
-        let wal = self.current_wal();
-        self.state.write().do_commit(wal.as_deref(), transfer_id)
+        let (wal, feed) = self.current_wal_and_feed();
+        self.state.write().do_commit(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, transfer_id)
     }
 
     pub fn void_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
-        let wal = self.current_wal();
-        self.state.write().do_void(wal.as_deref(), transfer_id)
+        let (wal, feed) = self.current_wal_and_feed();
+        self.state.write().do_void(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, transfer_id)
     }
 
     /// Verifies the conservation invariant: the sum of all settled balances equals the total
@@ -1072,7 +1090,7 @@ impl Ledger {
     /// Replays a committed replicated transfer with full validation, hash-chain verification,
     /// and WAL journaling before state mutation.
     pub fn apply_replicated_transfer(&self, tr: Transfer) -> Result<(), PaySwitchError> {
-        let wal = self.current_wal();
+        let (wal, feed) = self.current_wal_and_feed();
         let mut state = self.state.write();
         if state.transfers.contains_key(&tr.id) {
             return Ok(());
@@ -1106,7 +1124,7 @@ impl Ledger {
             tr.amount,
             tr.currency,
         )?;
-        journal(wal.as_deref(), &WalRecord::Transfer(tr.clone()))?;
+        journal(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, &WalRecord::Transfer(tr.clone()))?;
         state.apply_committed(&tr);
         Ok(())
     }

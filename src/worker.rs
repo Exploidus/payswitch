@@ -1,4 +1,7 @@
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -91,10 +94,17 @@ fn parse_hex_u64(v: &Value) -> Option<u64> {
         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct QueueSnapshot {
+    pending: VecDeque<SettlementJob>,
+    dead_letters: Vec<SettlementJob>,
+}
+
 #[derive(Default)]
 pub struct SettlementQueue {
     pending: Mutex<VecDeque<SettlementJob>>,
     dead_letters: Mutex<Vec<SettlementJob>>,
+    persist_path: Option<PathBuf>,
 }
 
 impl SettlementQueue {
@@ -102,8 +112,64 @@ impl SettlementQueue {
         Self::default()
     }
 
+    /// Opens a durable `SettlementQueue` backed by an atomic JSON state file (`tmp` + `fsync` + `rename`).
+    /// Existing pending jobs and dead-letters are recovered on startup.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, PaySwitchError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let snap = if path_buf.exists() {
+            let raw = std::fs::read(&path_buf).map_err(|e| {
+                PaySwitchError::Internal(format!("Failed to read settlement queue: {}", e))
+            })?;
+            serde_json::from_slice::<QueueSnapshot>(&raw).map_err(|e| {
+                PaySwitchError::Internal(format!("Failed to decode settlement queue: {}", e))
+            })?
+        } else {
+            QueueSnapshot::default()
+        };
+        Ok(Self {
+            pending: Mutex::new(snap.pending),
+            dead_letters: Mutex::new(snap.dead_letters),
+            persist_path: Some(path_buf),
+        })
+    }
+
+    fn persist(&self) -> Result<(), PaySwitchError> {
+        let Some(ref path) = self.persist_path else {
+            return Ok(());
+        };
+        let snap = QueueSnapshot {
+            pending: self.pending.lock().clone(),
+            dead_letters: self.dead_letters.lock().clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&snap).map_err(|e| {
+            PaySwitchError::Internal(format!("Failed to encode settlement queue: {}", e))
+        })?;
+        let tmp = path.with_extension("queue.tmp");
+        {
+            let mut f = File::create(&tmp).map_err(|e| {
+                PaySwitchError::Internal(format!("Failed to create queue temp file: {}", e))
+            })?;
+            f.write_all(&bytes).map_err(|e| {
+                PaySwitchError::Internal(format!("Failed to write queue temp file: {}", e))
+            })?;
+            f.sync_data().map_err(|e| {
+                PaySwitchError::Internal(format!("Failed to sync queue temp file: {}", e))
+            })?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            PaySwitchError::Internal(format!("Failed to atomically persist queue: {}", e))
+        })?;
+        Ok(())
+    }
+
     pub fn enqueue(&self, job: SettlementJob) {
         self.pending.lock().push_back(job);
+        let _ = self.persist();
+    }
+
+    pub fn try_enqueue(&self, job: SettlementJob) -> Result<(), PaySwitchError> {
+        self.pending.lock().push_back(job);
+        self.persist()
     }
 
     pub fn pending_len(&self) -> usize {
@@ -115,7 +181,9 @@ impl SettlementQueue {
     }
 
     pub fn drain_dead_letters(&self) -> Vec<SettlementJob> {
-        std::mem::take(&mut *self.dead_letters.lock())
+        let drained = std::mem::take(&mut *self.dead_letters.lock());
+        let _ = self.persist();
+        drained
     }
 
     /// Processes all currently queued confirmation jobs using the supplied RPC clients.
@@ -257,6 +325,7 @@ impl SettlementQueue {
                 }
             }
         }
+        self.persist()?;
         Ok(committed)
     }
 }

@@ -3,7 +3,7 @@
 
 use axum::{
     body::to_bytes,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -32,6 +32,7 @@ use crate::auth::{ApiRole, AuthFailureKind, AuthRegistry, RateLimiter};
 use crate::compliance::{ComplianceEngine, ScreeningDecision};
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
+use crate::ha::{ReplicatedEntry, ReplicationFeed};
 use crate::ledger::{AccountType, Amount, Ledger, Transfer};
 use crate::metrics::{generate_reconciliation_report, MetricsRegistry, ReconciliationReport};
 use crate::router::{CrossBorderRoute, PaymentRouter, PendingFxSettlement};
@@ -61,6 +62,8 @@ pub struct AppState {
     pub webhook_secrets: HashMap<InstantRail, Vec<u8>>,
     /// Shared Prometheus metrics registry.
     pub metrics: Arc<MetricsRegistry>,
+    /// Live primary-to-replica WAL replication stream.
+    pub replication_feed: Arc<ReplicationFeed>,
     /// Server-authoritative pending cross-border FX holds keyed by `hold_transfer_id`.
     pub pending_fx: Mutex<HashMap<Uuid, PendingFxSettlement>>,
     /// Short-lived cache for reconciliation reports.
@@ -69,6 +72,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(ledger: Arc<Ledger>, compliance: Arc<ComplianceEngine>) -> Self {
+        let replication_feed = Arc::new(ReplicationFeed::new());
+        ledger.attach_replication_feed(replication_feed.clone());
         Self {
             ledger,
             compliance,
@@ -76,6 +81,7 @@ impl AppState {
             btc_network: BtcNetwork::Mainnet,
             webhook_secrets: HashMap::new(),
             metrics: Arc::new(MetricsRegistry::new()),
+            replication_feed,
             pending_fx: Mutex::new(HashMap::new()),
             reconciliation_cache: Mutex::new(None),
         }
@@ -378,6 +384,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/v1/reconciliation/report",
             get(reconciliation_report_handler),
         )
+        .route("/api/v1/replication/feed", get(replication_feed_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
@@ -974,6 +981,19 @@ async fn fx_reverse_handler(
         }
         Err(e) => fail(e),
     }
+}
+
+#[derive(Deserialize)]
+pub struct ReplicationFeedQuery {
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+async fn replication_feed_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ReplicationFeedQuery>,
+) -> Json<ApiResponse<Vec<ReplicatedEntry>>> {
+    Json(ApiResponse::ok(state.replication_feed.fetch_since(q.after_seq)))
 }
 
 async fn reconciliation_report_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {

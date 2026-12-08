@@ -3,8 +3,10 @@
 
 use payswitch::adapters::bitcoin::BtcNetwork;
 use payswitch::adapters::instant_mfs::InstantRail;
+use payswitch::adapters::transport::{BitcoindRpcClient, EvmJsonRpcClient};
 use payswitch::auth::{ApiRole, AuthRegistry, RateLimiter};
 use payswitch::server::create_protected_router;
+use payswitch::worker::SettlementQueue;
 use payswitch::{
     create_router, AccountType, Amount, AppState, ComplianceEngine, CompliancePolicy, Currency,
     Ledger, WriteAheadLog,
@@ -200,6 +202,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state = state.with_webhook_secret(rail, secret.into_bytes());
             }
         }
+    }
+
+    let worker_ledger = state.ledger.clone();
+    let queue_path = std::env::var("PAYSWITCH_QUEUE_PATH")
+        .unwrap_or_else(|_| "payswitch.queue.json".to_string());
+    let settlement_queue = Arc::new(SettlementQueue::open(&queue_path)?);
+    let btc_rpc = std::env::var("PAYSWITCH_BITCOIND_RPC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|url| {
+            BitcoindRpcClient::new(
+                url,
+                std::env::var("PAYSWITCH_BITCOIND_USER").ok(),
+                std::env::var("PAYSWITCH_BITCOIND_PASS").ok(),
+            )
+        });
+    let evm_rpc = std::env::var("PAYSWITCH_EVM_RPC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(EvmJsonRpcClient::new);
+    if btc_rpc.is_some() || evm_rpc.is_some() {
+        let q = settlement_queue.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                interval.tick().await;
+                if let Err(e) = q
+                    .process_tick(&worker_ledger, btc_rpc.as_ref(), evm_rpc.as_ref())
+                    .await
+                {
+                    warn!("Settlement worker tick error: {}", e);
+                }
+            }
+        });
+        info!("Durable settlement worker active (queue: '{}').", queue_path);
     }
 
     let state = Arc::new(state);

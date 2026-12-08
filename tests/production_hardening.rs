@@ -432,3 +432,85 @@ fn test_pacs009_validation_and_xml_escaping() {
     assert!(xml.contains("E2E&amp;1"));
     assert!(xml.contains(">50000.00<"));
 }
+
+#[tokio::test]
+async fn test_durable_settlement_queue_survives_restart() {
+    let q_path = std::env::temp_dir().join(format!("payswitch_q_{}.json", uuid::Uuid::new_v4()));
+    let ledger = Ledger::new();
+    let vault = ledger.create_account(AccountType::Asset, Currency::BTC);
+    let user = ledger.create_account(AccountType::Liability, Currency::BTC);
+    let escrow = ledger.create_account(AccountType::Liability, Currency::BTC);
+    ledger.credit_inbound_settlement(vault, Amount(10_000), Currency::BTC).unwrap();
+    ledger.credit_inbound_settlement(user, Amount(10_000), Currency::BTC).unwrap();
+    let hold = ledger.reserve_hold(user, escrow, Amount(2_000), Currency::BTC).unwrap();
+
+    {
+        let q = SettlementQueue::open(&q_path).unwrap();
+        q.enqueue(SettlementJob::BtcHoldConfirmation {
+            hold_transfer_id: hold.id,
+            txid: "tx-restart-1".into(),
+            required_confirmations: 3,
+            attempts: 0,
+            max_attempts: 1,
+            expected_address: None,
+            expected_amount_sats: None,
+        });
+        assert_eq!(q.pending_len(), 1);
+    }
+
+    // Re-open after simulated restart: pending job is still there; process_tick moves to dead_letters
+    {
+        let q = SettlementQueue::open(&q_path).unwrap();
+        assert_eq!(q.pending_len(), 1);
+        let committed = q.process_tick(&ledger, None, None).await.unwrap();
+        assert_eq!(committed, 0);
+        assert_eq!(q.pending_len(), 0);
+        assert_eq!(q.dead_letter_len(), 1);
+    }
+
+    // Re-open again: dead_letter survived restart
+    {
+        let q = SettlementQueue::open(&q_path).unwrap();
+        assert_eq!(q.dead_letter_len(), 1);
+    }
+    let _ = std::fs::remove_file(&q_path);
+}
+
+#[tokio::test]
+async fn test_live_replication_feed_auto_publishes_and_serves_http() {
+    let primary = Arc::new(Ledger::new());
+    let state = Arc::new(AppState::new(
+        primary.clone(),
+        Arc::new(ComplianceEngine::new(CompliancePolicy::default())),
+    ));
+    let app = payswitch::create_router(state.clone());
+
+    let vault = primary.create_account(AccountType::Asset, Currency::USD);
+    let a = primary.create_account(AccountType::Liability, Currency::USD);
+    let b = primary.create_account(AccountType::Liability, Currency::USD);
+    primary.credit_inbound_settlement(vault, Amount(20_000), Currency::USD).unwrap();
+    primary.credit_inbound_settlement(a, Amount(20_000), Currency::USD).unwrap();
+    primary.execute_transfer(a, b, Amount(5_000), Currency::USD).unwrap();
+    let h = primary.reserve_hold(a, b, Amount(1_000), Currency::USD).unwrap();
+    primary.commit_hold(h.id).unwrap();
+
+    let replica = ReplicaLedger::new();
+    let synced = replica.sync_from_feed(&state.replication_feed).unwrap();
+    assert_eq!(synced, 8);
+    assert_eq!(replica.ledger.audit_chain_tip(), primary.audit_chain_tip());
+    assert!(replica.ledger.verify_ledger_invariants());
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/replication/feed?after_seq=5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["data"].as_array().unwrap().len(), 3);
+}
