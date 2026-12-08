@@ -123,8 +123,14 @@ impl<'a> PaymentRouter<'a> {
         inbound_amount: Amount,
         route: &CrossBorderRoute,
     ) -> Result<PendingFxSettlement, PaySwitchError> {
+        route.validate()?;
         let (converted_amount, fee_amount) = route.convert(inbound_amount)?;
-        let net_source = Amount(inbound_amount.0.saturating_sub(fee_amount.0));
+        let net_source = Amount(
+            inbound_amount
+                .0
+                .checked_sub(fee_amount.0)
+                .ok_or(PaySwitchError::Overflow)?,
+        );
         let hold = self.ledger.reserve_hold(
             inbound_nostro_id,
             merchant_account_id,
@@ -142,23 +148,28 @@ impl<'a> PaymentRouter<'a> {
         })
     }
 
-    /// Phase 2a (Capture): commits the held FX settlement and collects platform fee if > 0.
+    /// Phase 2a (Capture): atomically commits the held FX settlement and collects platform fee if > 0.
     pub fn capture_cross_border_settlement(
         &self,
         pending: &PendingFxSettlement,
         platform_fee_id: Option<Uuid>,
     ) -> Result<Transfer, PaySwitchError> {
         if pending.fee_amount.0 > 0 {
-            if let Some(fee_acc) = platform_fee_id {
-                self.ledger.execute_transfer(
-                    pending.inbound_nostro_id,
-                    fee_acc,
-                    pending.fee_amount,
-                    pending.source_currency,
-                )?;
-            }
+            let fee_acc = platform_fee_id.ok_or_else(|| {
+                PaySwitchError::InvalidRailRequest(
+                    "platform_fee_id is required when fee_amount > 0".into(),
+                )
+            })?;
+            self.ledger.commit_hold_with_fee(
+                pending.hold_transfer_id,
+                pending.inbound_nostro_id,
+                fee_acc,
+                pending.fee_amount,
+                pending.source_currency,
+            )
+        } else {
+            self.ledger.commit_hold(pending.hold_transfer_id)
         }
-        self.ledger.commit_hold(pending.hold_transfer_id)
     }
 
     /// Phase 2b (Reverse): voids a pending FX settlement hold cleanly.

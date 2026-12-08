@@ -35,7 +35,11 @@ fn test_hmac_request_signing_and_rbac() {
         authorize_headers(&auth, &headers, "POST", "/api/v1/transfers", body, ApiRole::Operator),
         Ok(ApiRole::Operator)
     );
-    // Operator cannot access Admin endpoints
+    // Operator cannot access Admin endpoints (fresh signature so RBAC, not replay, triggers 403)
+    let ts2 = ts + 1;
+    let sig2 = AuthRegistry::sign_payload(b"super-secret-op", ts2, "POST", "/api/v1/transfers", body);
+    headers.insert("X-PaySwitch-Timestamp", HeaderValue::from_str(&ts2.to_string()).unwrap());
+    headers.insert("X-PaySwitch-Signature", HeaderValue::from_str(&sig2).unwrap());
     assert_eq!(
         authorize_headers(&auth, &headers, "POST", "/api/v1/transfers", body, ApiRole::Admin),
         Err(StatusCode::FORBIDDEN)

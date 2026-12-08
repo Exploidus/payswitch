@@ -78,8 +78,8 @@ pub struct Transfer {
 
 /// What an idempotency key was first used for, so a reused key with different
 /// parameters can be rejected instead of silently returning an unrelated result.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum IdemEntry {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdemEntry {
     Transfer {
         transfer_id: Uuid,
         debit: Uuid,
@@ -92,6 +92,15 @@ enum IdemEntry {
         amount: Amount,
         currency: Currency,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerSnapshot {
+    pub accounts: Vec<Account>,
+    pub transfers: Vec<Transfer>,
+    pub idempotency: HashMap<String, IdemEntry>,
+    pub merkle_tip: [u8; 32],
+    pub total_inbound: u128,
 }
 
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -643,6 +652,99 @@ impl Ledger {
         self.wal.read().clone()
     }
 
+    /// Atomically commits a pending hold AND transfers a platform fee under the single ledger lock.
+    pub fn commit_hold_with_fee(
+        &self,
+        hold_id: Uuid,
+        fee_source_id: Uuid,
+        fee_account_id: Uuid,
+        fee_amount: Amount,
+        fee_currency: Currency,
+    ) -> Result<Transfer, PaySwitchError> {
+        let wal = self.current_wal();
+        let mut st = self.state.write();
+
+        // 1. Validate hold commit preconditions
+        let hold = st
+            .transfers
+            .get(&hold_id)
+            .ok_or(PaySwitchError::InvalidTransferState(hold_id))?
+            .clone();
+        if hold.status != TransferStatus::Pending {
+            return Err(PaySwitchError::InvalidTransferState(hold_id));
+        }
+        let hold_credit = st.active_account(hold.credit_account_id, hold.currency)?;
+        hold_credit
+            .settled_balance
+            .0
+            .checked_add(hold.amount.0)
+            .ok_or(PaySwitchError::Overflow)?;
+        if !st.accounts.contains_key(&hold.debit_account_id) {
+            return Err(PaySwitchError::AccountNotFound(hold.debit_account_id));
+        }
+
+        // 2. Validate fee transfer preconditions (accounting for the pending hold being settled)
+        if fee_amount.0 > 0 {
+            if fee_source_id == fee_account_id {
+                return Err(PaySwitchError::IdenticalAccounts(fee_source_id));
+            }
+            let src = st.active_account(fee_source_id, fee_currency)?;
+            let mut src_available = src.available_balance().0;
+            if fee_source_id == hold.credit_account_id && fee_currency == hold.currency {
+                src_available = src_available.saturating_add(hold.amount.0);
+            }
+            if src_available < fee_amount.0 {
+                return Err(PaySwitchError::InsufficientFunds(
+                    fee_source_id,
+                    fee_amount.0,
+                    src_available,
+                ));
+            }
+            let dst = st.active_account(fee_account_id, fee_currency)?;
+            dst.settled_balance
+                .0
+                .checked_add(fee_amount.0)
+                .ok_or(PaySwitchError::Overflow)?;
+        }
+
+        // 3. Journal commit first, then fee transfer (if > 0)
+        journal(
+            wal.as_deref(),
+            &WalRecord::CommitHold {
+                transfer_id: hold_id,
+            },
+        )?;
+        let committed = st.do_commit(None, hold_id)?;
+
+        if fee_amount.0 > 0 {
+            let fee_id = Uuid::new_v4();
+            let prev = st.latest_hash;
+            let entry_hash = compute_entry_hash(
+                &prev,
+                fee_id,
+                fee_source_id,
+                fee_account_id,
+                fee_amount,
+                fee_currency,
+            );
+            let fee_tr = Transfer {
+                id: fee_id,
+                debit_account_id: fee_source_id,
+                credit_account_id: fee_account_id,
+                amount: fee_amount,
+                currency: fee_currency,
+                status: TransferStatus::Committed,
+                timestamp: Utc::now(),
+                previous_entry_hash: prev,
+                entry_hash,
+            };
+            journal(wal.as_deref(), &WalRecord::Transfer(fee_tr.clone()))?;
+            st.apply_committed(&fee_tr);
+        }
+
+        Ok(committed)
+    }
+
     /// Re-applies one recovered WAL record without journaling it again.
     pub fn apply_wal_record(&self, record: WalRecord) -> Result<(), PaySwitchError> {
         let mut st = self.state.write();
@@ -912,12 +1014,32 @@ impl Ledger {
         self.state.read().transfers.len()
     }
 
+    pub fn committed_transfer_count(&self) -> usize {
+        self.state
+            .read()
+            .transfers
+            .values()
+            .filter(|t| t.status == TransferStatus::Committed)
+            .count()
+    }
+
     pub fn get_transfer(&self, transfer_id: Uuid) -> Option<Transfer> {
         self.state.read().transfers.get(&transfer_id).cloned()
     }
 
     pub fn export_accounts(&self) -> Vec<Account> {
         self.state.read().accounts.values().cloned().collect()
+    }
+
+    pub fn export_snapshot(&self) -> LedgerSnapshot {
+        let st = self.state.read();
+        LedgerSnapshot {
+            accounts: st.accounts.values().cloned().collect(),
+            transfers: st.transfers.values().cloned().collect(),
+            idempotency: st.idempotency.clone(),
+            merkle_tip: st.latest_hash,
+            total_inbound: st.total_inbound,
+        }
     }
 
     pub fn restore_snapshot(&self, accounts: Vec<Account>, merkle_tip: [u8; 32]) {
@@ -932,44 +1054,60 @@ impl Ledger {
         state.latest_hash = merkle_tip;
     }
 
-    /// Replays a committed transfer preserving its original transfer ID and Merkle hash.
+    pub fn restore_full_snapshot(&self, snap: LedgerSnapshot) {
+        let mut state = self.state.write();
+        state.accounts.clear();
+        for acc in snap.accounts {
+            state.accounts.insert(acc.id, acc);
+        }
+        state.transfers.clear();
+        for tr in snap.transfers {
+            state.transfers.insert(tr.id, tr);
+        }
+        state.idempotency = snap.idempotency;
+        state.total_inbound = snap.total_inbound;
+        state.latest_hash = snap.merkle_tip;
+    }
+
+    /// Replays a committed replicated transfer with full validation, hash-chain verification,
+    /// and WAL journaling before state mutation.
     pub fn apply_replicated_transfer(&self, tr: Transfer) -> Result<(), PaySwitchError> {
+        let wal = self.current_wal();
         let mut state = self.state.write();
         if state.transfers.contains_key(&tr.id) {
             return Ok(());
         }
-        {
-            let debit = state
-                .accounts
-                .get(&tr.debit_account_id)
-                .ok_or(PaySwitchError::AccountNotFound(tr.debit_account_id))?;
-            if debit.available_balance().0 < tr.amount.0 {
-                return Err(PaySwitchError::InsufficientFunds(
-                    tr.debit_account_id,
-                    debit.available_balance().0,
-                    tr.amount.0,
-                ));
-            }
-            if !state.accounts.contains_key(&tr.credit_account_id) {
-                return Err(PaySwitchError::AccountNotFound(tr.credit_account_id));
-            }
+        if tr.status != TransferStatus::Committed {
+            return Err(PaySwitchError::InvalidTransferState(tr.id));
         }
-        if let Some(debit) = state.accounts.get_mut(&tr.debit_account_id) {
-            debit.settled_balance.0 = debit
-                .settled_balance
-                .0
-                .checked_sub(tr.amount.0)
-                .ok_or_else(|| PaySwitchError::Internal("debit underflow".into()))?;
+        if tr.previous_entry_hash != state.latest_hash {
+            return Err(PaySwitchError::Internal(format!(
+                "Replication: audit hash chain discontinuity at transfer {}",
+                tr.id
+            )));
         }
-        if let Some(credit) = state.accounts.get_mut(&tr.credit_account_id) {
-            credit.settled_balance.0 = credit
-                .settled_balance
-                .0
-                .checked_add(tr.amount.0)
-                .ok_or_else(|| PaySwitchError::Internal("credit overflow".into()))?;
+        let expected = compute_entry_hash(
+            &tr.previous_entry_hash,
+            tr.id,
+            tr.debit_account_id,
+            tr.credit_account_id,
+            tr.amount,
+            tr.currency,
+        );
+        if expected != tr.entry_hash {
+            return Err(PaySwitchError::Internal(format!(
+                "Replication: entry hash mismatch at transfer {}",
+                tr.id
+            )));
         }
-        state.latest_hash = tr.entry_hash;
-        state.transfers.insert(tr.id, tr);
+        state.validate_transfer(
+            tr.debit_account_id,
+            tr.credit_account_id,
+            tr.amount,
+            tr.currency,
+        )?;
+        journal(wal.as_deref(), &WalRecord::Transfer(tr.clone()))?;
+        state.apply_committed(&tr);
         Ok(())
     }
 }

@@ -268,7 +268,7 @@ impl WriteAheadLog {
         Ok(records)
     }
 
-    /// Writes a HMAC-SHA256 signed ledger snapshot to `<wal_path>.snapshot.json`.
+    /// Writes an HMAC-SHA256 signed ledger snapshot atomically (`tmp` + `fsync` + `rename`).
     pub fn write_signed_snapshot(
         &self,
         accounts: Vec<crate::ledger::Account>,
@@ -279,8 +279,33 @@ impl WriteAheadLog {
             accounts,
             merkle_tip,
             created_at: chrono::Utc::now(),
+            full_snapshot: None,
         };
-        let raw = serde_json::to_vec(&payload)
+        self.write_snapshot_payload(&payload, signing_key)
+    }
+
+    /// Writes a full HMAC-SHA256 signed ledger snapshot (accounts, transfers, holds, idempotency,
+    /// Merkle tip, and `total_inbound`) atomically.
+    pub fn write_full_snapshot(
+        &self,
+        snapshot: crate::ledger::LedgerSnapshot,
+        signing_key: &[u8],
+    ) -> Result<PathBuf, PaySwitchError> {
+        let payload = SnapshotPayload {
+            accounts: snapshot.accounts.clone(),
+            merkle_tip: snapshot.merkle_tip,
+            created_at: chrono::Utc::now(),
+            full_snapshot: Some(snapshot),
+        };
+        self.write_snapshot_payload(&payload, signing_key)
+    }
+
+    fn write_snapshot_payload(
+        &self,
+        payload: &SnapshotPayload,
+        signing_key: &[u8],
+    ) -> Result<PathBuf, PaySwitchError> {
+        let raw = serde_json::to_vec(payload)
             .map_err(|e| PaySwitchError::Internal(format!("Snapshot serialize failed: {}", e)))?;
         let signature_hex = crate::adapters::instant_mfs::hmac_sha256_hex(signing_key, &raw);
         let signed = SignedLedgerSnapshot {
@@ -289,10 +314,24 @@ impl WriteAheadLog {
             signature_hex,
         };
         let snap_path = self.path.with_extension("snapshot.json");
+        let tmp_path = self.path.with_extension("snapshot.json.tmp");
         let snap_bytes = serde_json::to_vec_pretty(&signed)
             .map_err(|e| PaySwitchError::Internal(format!("Signed snapshot encode failed: {}", e)))?;
-        std::fs::write(&snap_path, snap_bytes)
-            .map_err(|e| PaySwitchError::Internal(format!("Failed to write snapshot: {}", e)))?;
+        {
+            let mut f = File::create(&tmp_path)
+                .map_err(|e| io_err("Failed to create temp snapshot", e))?;
+            f.write_all(&snap_bytes)
+                .map_err(|e| io_err("Failed to write temp snapshot", e))?;
+            f.sync_data()
+                .map_err(|e| io_err("Failed to sync temp snapshot", e))?;
+        }
+        std::fs::rename(&tmp_path, &snap_path)
+            .map_err(|e| io_err("Failed to atomically replace snapshot", e))?;
+        if let Some(parent) = snap_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(snap_path)
     }
 
@@ -319,16 +358,27 @@ impl WriteAheadLog {
             .map_err(|e| PaySwitchError::Internal(format!("Snapshot payload decode failed: {}", e)))
     }
 
-    /// Compacts the WAL file back to a fresh header after a signed snapshot has been persisted.
+    /// Atomically compacts the WAL file back to a fresh header (`tmp` + `fsync` + `rename`).
     pub fn compact(&self) -> Result<(), PaySwitchError> {
         let mut inner = self.inner.lock();
-        let mut file = OpenOptions::new()
+        let tmp_path = self.path.with_extension("wal.compact.tmp");
+        {
+            let mut tmp_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| io_err("Failed to create temp WAL for compaction", e))?;
+            write_header(&mut tmp_file)?;
+        }
+        std::fs::rename(&tmp_path, &self.path)
+            .map_err(|e| io_err("Failed to atomically replace WAL during compaction", e))?;
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .truncate(true)
             .open(&self.path)
-            .map_err(|e| PaySwitchError::Internal(format!("WAL truncate failed: {}", e)))?;
-        write_header(&mut file)?;
+            .map_err(|e| io_err("Failed to reopen compacted WAL", e))?;
         inner.file = file;
         inner.len = HEADER_LEN as u64;
         Ok(())
@@ -340,6 +390,8 @@ pub struct SnapshotPayload {
     pub accounts: Vec<crate::ledger::Account>,
     pub merkle_tip: [u8; 32],
     pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default)]
+    pub full_snapshot: Option<crate::ledger::LedgerSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,24 +400,36 @@ pub struct SignedLedgerSnapshot {
     pub signature_hex: String,
 }
 
-/// Applies a slice of WAL records sequentially to a ledger.
-pub fn replay_wal_records(ledger: &crate::ledger::Ledger, records: &[WalRecord]) {
+/// Applies a slice of WAL records sequentially to a ledger, failing fast on any invalid record.
+pub fn replay_wal_records(
+    ledger: &crate::ledger::Ledger,
+    records: &[WalRecord],
+) -> Result<(), PaySwitchError> {
     for record in records {
-        let _ = ledger.apply_wal_record(record.clone());
+        ledger.apply_wal_record(record.clone())?;
     }
+    Ok(())
 }
 
 /// Boots a `Ledger` from any verified signed snapshot followed by remaining WAL records.
+/// Fails closed if an existing snapshot is corrupt/forged or if any WAL record fails replay.
 pub fn boot_ledger_from_wal<P: AsRef<Path>>(
     wal_path: P,
     snapshot_key: &[u8],
 ) -> Result<(crate::ledger::Ledger, WriteAheadLog), PaySwitchError> {
-    let wal = WriteAheadLog::open(wal_path)?;
+    let wal_path_ref = wal_path.as_ref();
+    let wal = WriteAheadLog::open(wal_path_ref)?;
     let ledger = crate::ledger::Ledger::new();
-    if let Ok(snap) = wal.load_signed_snapshot(snapshot_key) {
-        ledger.restore_snapshot(snap.accounts, snap.merkle_tip);
+    let snap_path = wal_path_ref.with_extension("snapshot.json");
+    if snap_path.exists() {
+        let snap = wal.load_signed_snapshot(snapshot_key)?;
+        if let Some(full) = snap.full_snapshot {
+            ledger.restore_full_snapshot(full);
+        } else {
+            ledger.restore_snapshot(snap.accounts, snap.merkle_tip);
+        }
     }
     let records = wal.recover()?;
-    replay_wal_records(&ledger, &records);
+    replay_wal_records(&ledger, &records)?;
     Ok((ledger, wal))
 }

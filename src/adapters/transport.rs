@@ -182,7 +182,51 @@ impl EvmJsonRpcClient {
                 status, body
             )));
         }
+        if let Some(err) = body.get("error").filter(|v| !v.is_null()) {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "evm rpc error: {}",
+                err
+            )));
+        }
         Ok(body)
+    }
+
+    pub async fn get_block_number(&self) -> Result<u64, PaySwitchError> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_blockNumber",
+            "params": []
+        });
+        let resp = self
+            .http
+            .post(&self.rpc_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("evm rpc error: {}", e)))?;
+        let status = resp.status();
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("evm rpc decode: {}", e)))?;
+        if !status.is_success() {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "evm rpc HTTP {}: {}",
+                status, body
+            )));
+        }
+        if let Some(err) = body.get("error").filter(|v| !v.is_null()) {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "evm rpc error: {}",
+                err
+            )));
+        }
+        let hex = body["result"]
+            .as_str()
+            .ok_or_else(|| PaySwitchError::InvalidRailRequest("missing eth_blockNumber result".into()))?;
+        u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("invalid blockNumber hex: {}", e)))
     }
 }
 

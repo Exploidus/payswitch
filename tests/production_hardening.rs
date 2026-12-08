@@ -67,9 +67,14 @@ async fn test_protected_router_auth_rbac_and_rate_limit() {
         .unwrap();
     assert_eq!(r2.status(), StatusCode::FORBIDDEN);
 
-    // 3. Operator POST (within rate limit 2/min) -> 201, 201, then 429
-    let op_sig = AuthRegistry::sign_payload(b"op-secret", ts, "POST", "/api/v1/accounts", &payload);
-    for expected in [StatusCode::CREATED, StatusCode::CREATED, StatusCode::TOO_MANY_REQUESTS] {
+    // 3. Operator POST (within rate limit 2/min) -> 201, 201, then 429 (each with distinct timestamp to satisfy replay guard)
+    for (idx, expected) in [StatusCode::CREATED, StatusCode::CREATED, StatusCode::TOO_MANY_REQUESTS]
+        .into_iter()
+        .enumerate()
+    {
+        let req_ts = ts + idx as i64;
+        let op_sig =
+            AuthRegistry::sign_payload(b"op-secret", req_ts, "POST", "/api/v1/accounts", &payload);
         let resp = app
             .clone()
             .oneshot(
@@ -78,8 +83,8 @@ async fn test_protected_router_auth_rbac_and_rate_limit() {
                     .uri("/api/v1/accounts")
                     .header("content-type", "application/json")
                     .header("X-PaySwitch-Key-Id", "op-1")
-                    .header("X-PaySwitch-Timestamp", ts.to_string())
-                    .header("X-PaySwitch-Signature", op_sig.clone())
+                    .header("X-PaySwitch-Timestamp", req_ts.to_string())
+                    .header("X-PaySwitch-Signature", op_sig)
                     .body(Body::from(payload.clone()))
                     .unwrap(),
             )
@@ -166,6 +171,8 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
         required_confirmations: 3,
         attempts: 0,
         max_attempts: 2,
+        expected_address: None,
+        expected_amount_sats: None,
     });
     queue.enqueue(SettlementJob::BtcHoldConfirmation {
         hold_transfer_id: h_fail.id,
@@ -173,6 +180,8 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
         required_confirmations: 3,
         attempts: 0,
         max_attempts: 1,
+        expected_address: None,
+        expected_amount_sats: None,
     });
 
     let btc_client = BitcoindRpcClient::new(format!("http://{}/btc", addr), None, None);
@@ -224,9 +233,202 @@ fn test_primary_replica_ha_wal_sync() {
     let tr = primary.execute_transfer(a, b, Amount(3_000), Currency::USD).unwrap();
     feed.publish(WalRecord::Transfer(tr));
 
-    let synced = replica.sync_from_feed(&feed);
+    let synced = replica.sync_from_feed(&feed).unwrap();
     assert_eq!(synced, 6);
     assert_eq!(replica.last_seq(), 6);
     assert!(replica.ledger.verify_ledger_invariants());
     assert_eq!(replica.ledger.audit_chain_tip(), primary.audit_chain_tip());
+}
+
+#[test]
+fn test_auth_replay_protection_and_i64_min_timestamp() {
+    let auth = AuthRegistry::new(300);
+    auth.register_key("k1", b"secret-key-123456".as_slice(), ApiRole::Operator);
+    let ts = Utc::now().timestamp();
+    let body = b"{\"a\":1}";
+    let sig = AuthRegistry::sign_payload(b"secret-key-123456", ts, "POST", "/api/v1/transfers", body);
+
+    assert!(auth
+        .verify_request("k1", ts, "POST", "/api/v1/transfers", body, &sig, ApiRole::Operator)
+        .is_ok());
+    // Replaying the exact same signature inside the window must be rejected
+    assert!(auth
+        .verify_request("k1", ts, "POST", "/api/v1/transfers", body, &sig, ApiRole::Operator)
+        .is_err());
+    // Extreme i64::MIN timestamp must never panic
+    assert!(auth
+        .verify_request("k1", i64::MIN, "POST", "/api/v1/transfers", body, &sig, ApiRole::Operator)
+        .is_err());
+}
+
+#[tokio::test]
+async fn test_evm_block_depth_and_rpc_error_never_auto_voids() {
+    use axum::{extract::Json as AxumJson, routing::post, Router};
+    use tokio::net::TcpListener;
+
+    let mock_router = Router::new().route(
+        "/evm",
+        post(|AxumJson(body): AxumJson<serde_json::Value>| async move {
+            let method = body["method"].as_str().unwrap_or("");
+            if method == "eth_blockNumber" {
+                AxumJson(json!({ "jsonrpc": "2.0", "id": body["id"], "result": "0x64", "error": null }))
+            } else {
+                let hash = body["params"][0].as_str().unwrap_or("");
+                if hash == "0xshallow" {
+                    // blockNumber 0x64 == 100 -> depth = 1 (< 3 required), no confirmations field!
+                    AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": { "status": "0x1", "blockNumber": "0x64", "to": "0xmerchant" },
+                        "error": null
+                    }))
+                } else {
+                    // blockNumber 0x60 == 96 -> depth = 5 (>= 3 required)
+                    AxumJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": { "status": "0x1", "blockNumber": "0x60", "to": "0xmerchant" },
+                        "error": null
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_router).await.unwrap();
+    });
+
+    let ledger = Ledger::new();
+    let vault = ledger.create_account(AccountType::Asset, Currency::USDC);
+    let user = ledger.create_account(AccountType::Liability, Currency::USDC);
+    let escrow = ledger.create_account(AccountType::Liability, Currency::USDC);
+    ledger.credit_inbound_settlement(vault, Amount(10_000), Currency::USDC).unwrap();
+    ledger.credit_inbound_settlement(user, Amount(10_000), Currency::USDC).unwrap();
+
+    let h_shallow = ledger.reserve_hold(user, escrow, Amount(1000), Currency::USDC).unwrap();
+    let h_deep = ledger.reserve_hold(user, escrow, Amount(2000), Currency::USDC).unwrap();
+    let h_rpc_err = ledger.reserve_hold(user, escrow, Amount(3000), Currency::USDC).unwrap();
+
+    let queue = SettlementQueue::new();
+    queue.enqueue(SettlementJob::EvmHoldConfirmation {
+        hold_transfer_id: h_shallow.id,
+        tx_hash: "0xshallow".into(),
+        required_confirmations: 3,
+        attempts: 0,
+        max_attempts: 1,
+        expected_to: Some("0xmerchant".into()),
+    });
+    queue.enqueue(SettlementJob::EvmHoldConfirmation {
+        hold_transfer_id: h_deep.id,
+        tx_hash: "0xdeep".into(),
+        required_confirmations: 3,
+        attempts: 0,
+        max_attempts: 1,
+        expected_to: Some("0xmerchant".into()),
+    });
+    // RPC failure for BTC (no btc_client) must dead-letter WITHOUT voiding
+    queue.enqueue(SettlementJob::BtcHoldConfirmation {
+        hold_transfer_id: h_rpc_err.id,
+        txid: "any".into(),
+        required_confirmations: 3,
+        attempts: 0,
+        max_attempts: 1,
+        expected_address: None,
+        expected_amount_sats: None,
+    });
+
+    let evm_client =
+        payswitch::adapters::transport::EvmJsonRpcClient::new(format!("http://{}/evm", addr));
+    let committed = queue.process_tick(&ledger, None, Some(&evm_client)).await.unwrap();
+    assert_eq!(committed, 1);
+    assert_eq!(queue.dead_letter_len(), 2);
+    assert_eq!(ledger.get_transfer(h_deep.id).unwrap().status, TransferStatus::Committed);
+    assert_eq!(ledger.get_transfer(h_shallow.id).unwrap().status, TransferStatus::Pending);
+    assert_eq!(ledger.get_transfer(h_rpc_err.id).unwrap().status, TransferStatus::Pending);
+}
+
+#[test]
+fn test_full_snapshot_preserves_pending_holds_and_idempotency() {
+    let wal_path = std::env::temp_dir().join(format!("payswitch_fullsnap_{}.wal", uuid::Uuid::new_v4()));
+    let key = b"full-snap-secret-key";
+
+    let (l1, w1) = boot_ledger_from_wal(&wal_path, key).unwrap();
+    let vault = l1.create_account(AccountType::Asset, Currency::USD);
+    let user = l1.create_account(AccountType::Liability, Currency::USD);
+    let merchant = l1.create_account(AccountType::Liability, Currency::USD);
+    l1.credit_inbound_settlement(vault, Amount(50_000), Currency::USD).unwrap();
+    l1.credit_inbound_settlement(user, Amount(50_000), Currency::USD).unwrap();
+
+    let hold = l1.reserve_hold(user, merchant, Amount(10_000), Currency::USD).unwrap();
+    l1.execute_transfer_idempotent("idem-1", user, merchant, Amount(5_000), Currency::USD)
+        .unwrap();
+
+    let snap_path = w1.write_full_snapshot(l1.export_snapshot(), key).unwrap();
+    w1.compact().unwrap();
+    drop(w1);
+
+    let (l2, _w2) = boot_ledger_from_wal(&wal_path, key).unwrap();
+    assert!(l2.verify_ledger_invariants());
+    // Pending hold survived compaction and can be committed!
+    let committed = l2.commit_hold(hold.id).unwrap();
+    assert_eq!(committed.status, TransferStatus::Committed);
+    // Idempotency key survived compaction and rejects different amount!
+    assert!(l2
+        .execute_transfer_idempotent("idem-1", user, merchant, Amount(9_999), Currency::USD)
+        .is_err());
+
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&snap_path);
+}
+
+#[test]
+fn test_replica_rejects_invalid_transfer_without_advancing_seq() {
+    let feed = ReplicationFeed::new();
+    let replica = ReplicaLedger::new();
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    feed.publish(WalRecord::CreateAccount {
+        id: a,
+        account_type: AccountType::Liability,
+        currency: Currency::USD,
+    });
+    assert_eq!(replica.sync_from_feed(&feed).unwrap(), 1);
+    assert_eq!(replica.last_seq(), 1);
+
+    // Publish an invalid transfer (non-existent credit account & bogus hash)
+    feed.publish(WalRecord::Transfer(payswitch::Transfer {
+        id: uuid::Uuid::new_v4(),
+        debit_account_id: a,
+        credit_account_id: b,
+        amount: Amount(100),
+        currency: Currency::USD,
+        status: TransferStatus::Committed,
+        timestamp: Utc::now(),
+        previous_entry_hash: [0u8; 32],
+        entry_hash: [0xAB; 32],
+    }));
+    assert!(replica.sync_from_feed(&feed).is_err());
+    assert_eq!(replica.last_seq(), 1);
+}
+
+#[test]
+fn test_pacs009_validation_and_xml_escaping() {
+    use payswitch::adapters::iso20022::Pacs009InstitutionTransfer;
+
+    let bad = Pacs009InstitutionTransfer {
+        message_id: "MSG<1>".into(),
+        end_to_end_id: "E2E&1".into(),
+        instructing_bic: "BAD".into(),
+        instructed_bic: "DBBLBDDH".into(),
+        settlement_amount: Amount(5_000_000),
+        currency: Currency::BDT,
+        settlement_method: "BADMTD".into(),
+    };
+    assert!(bad.validate().is_err());
+    let xml = bad.to_xml();
+    assert!(xml.contains("MSG&lt;1&gt;"));
+    assert!(xml.contains("E2E&amp;1"));
+    assert!(xml.contains(">50000.00<"));
 }

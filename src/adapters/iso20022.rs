@@ -240,9 +240,27 @@ pub struct Pacs009InstitutionTransfer {
 
 impl Pacs009InstitutionTransfer {
     pub fn validate(&self) -> Result<(), PaySwitchError> {
-        if self.instructing_bic.len() < 8 || self.instructed_bic.len() < 8 {
+        if self.message_id.is_empty() || self.message_id.len() > 35 {
             return Err(PaySwitchError::InvalidRailRequest(
-                "Invalid BIC length for pacs.009".into(),
+                "Invalid pacs.009 message_id (must be 1..=35 chars)".into(),
+            ));
+        }
+        if self.end_to_end_id.is_empty() || self.end_to_end_id.len() > 35 {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "Invalid pacs.009 end_to_end_id (must be 1..=35 chars)".into(),
+            ));
+        }
+        if !is_valid_bic(&self.instructing_bic) || !is_valid_bic(&self.instructed_bic) {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "Invalid BIC format for pacs.009 (expected BIC8 or BIC11)".into(),
+            ));
+        }
+        if !matches!(
+            self.settlement_method.as_str(),
+            "INDA" | "INGA" | "CLRG" | "COVE"
+        ) {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "Invalid pacs.009 settlement_method (expected INDA, INGA, CLRG, or COVE)".into(),
             ));
         }
         if self.settlement_amount.0 == 0 {
@@ -261,13 +279,13 @@ impl Pacs009InstitutionTransfer {
              <InstgAgt><FinInstnId><BICFI>{}</BICFI></FinInstnId></InstgAgt>\
              <InstdAgt><FinInstnId><BICFI>{}</BICFI></FinInstnId></InstdAgt>\
              </CdtTrfTxInf></FICdtTrf></Document>",
-            self.message_id,
-            self.settlement_method,
-            self.end_to_end_id,
+            xml_escape(&self.message_id),
+            xml_escape(&self.settlement_method),
+            xml_escape(&self.end_to_end_id),
             self.currency,
-            self.settlement_amount.0,
-            self.instructing_bic,
-            self.instructed_bic
+            self.currency.format_atomic(self.settlement_amount.0),
+            xml_escape(&self.instructing_bic),
+            xml_escape(&self.instructed_bic),
         )
     }
 }

@@ -28,18 +28,22 @@ use crate::adapters::iso8583::Iso8583Message;
 use crate::adapters::stablecoin::{
     validate_evm_address, validate_solana_address, StablecoinAdapter, StablecoinChain,
 };
-use crate::auth::{ApiRole, AuthRegistry, RateLimiter};
+use crate::auth::{ApiRole, AuthFailureKind, AuthRegistry, RateLimiter};
 use crate::compliance::{ComplianceEngine, ScreeningDecision};
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
 use crate::ledger::{AccountType, Amount, Ledger, Transfer};
-use crate::metrics::{generate_reconciliation_report, MetricsRegistry};
+use crate::metrics::{generate_reconciliation_report, MetricsRegistry, ReconciliationReport};
 use crate::router::{CrossBorderRoute, PaymentRouter, PendingFxSettlement};
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
 
 /// Confirmations required before an on-chain BTC UTXO may be spent by a payout.
 const BTC_REQUIRED_CONFIRMATIONS: u32 = 3;
 /// Confirmations required for stablecoin deposits.
 const STABLECOIN_MIN_CONFIRMATIONS: u32 = 12;
+/// Cache TTL for `/api/v1/reconciliation/report` to prevent full-ledger scan DoS.
+const RECONCILIATION_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Shared state container for all API routes.
 ///
@@ -55,6 +59,12 @@ pub struct AppState {
     pub btc_network: BtcNetwork,
     /// Server-side webhook signing secrets per instant rail. A rail without a secret cannot be verified.
     pub webhook_secrets: HashMap<InstantRail, Vec<u8>>,
+    /// Shared Prometheus metrics registry.
+    pub metrics: Arc<MetricsRegistry>,
+    /// Server-authoritative pending cross-border FX holds keyed by `hold_transfer_id`.
+    pub pending_fx: Mutex<HashMap<Uuid, PendingFxSettlement>>,
+    /// Short-lived cache for reconciliation reports.
+    reconciliation_cache: Mutex<Option<(Instant, ReconciliationReport)>>,
 }
 
 impl AppState {
@@ -65,6 +75,9 @@ impl AppState {
             api_key: None,
             btc_network: BtcNetwork::Mainnet,
             webhook_secrets: HashMap::new(),
+            metrics: Arc::new(MetricsRegistry::new()),
+            pending_fx: Mutex::new(HashMap::new()),
+            reconciliation_cache: Mutex::new(None),
         }
     }
 
@@ -525,13 +538,17 @@ async fn cross_border_handler(
         req.inbound_amount,
         &route,
     ) {
-        Ok((transfer, target_amount)) => ok(
-            StatusCode::OK,
-            CrossBorderSettlementResponse {
-                transfer,
-                target_currency_amount: target_amount,
-            },
-        ),
+        Ok((transfer, target_amount)) => {
+            state.metrics.fx_settlements_total.fetch_add(1, Ordering::Relaxed);
+            state.metrics.transfers_total.fetch_add(1, Ordering::Relaxed);
+            ok(
+                StatusCode::OK,
+                CrossBorderSettlementResponse {
+                    transfer,
+                    target_currency_amount: target_amount,
+                },
+            )
+        }
         Err(e) => fail(e),
     }
 }
@@ -576,14 +593,17 @@ async fn btc_payout_handler(
         total_hold,
         Currency::BTC,
     ) {
-        Ok(transfer) => ok(
-            StatusCode::CREATED,
-            BtcPayoutResponse {
-                transfer,
-                plan,
-                rail: adapter.rail_name(),
-            },
-        ),
+        Ok(transfer) => {
+            state.metrics.btc_payouts_total.fetch_add(1, Ordering::Relaxed);
+            ok(
+                StatusCode::CREATED,
+                BtcPayoutResponse {
+                    transfer,
+                    plan,
+                    rail: adapter.rail_name(),
+                },
+            )
+        }
         Err(e) => fail(e),
     }
 }
@@ -803,14 +823,18 @@ async fn stablecoin_payout_handler(
         ),
     };
     match res {
-        Ok(transfer) => ok(
-            StatusCode::CREATED,
-            StablecoinPayoutResponse {
-                transfer,
-                rail: adapter.rail_name(),
-                to_address: req.to_address,
-            },
-        ),
+        Ok(transfer) => {
+            state.metrics.stablecoin_payouts_total.fetch_add(1, Ordering::Relaxed);
+            state.metrics.transfers_total.fetch_add(1, Ordering::Relaxed);
+            ok(
+                StatusCode::CREATED,
+                StablecoinPayoutResponse {
+                    transfer,
+                    rail: adapter.rail_name(),
+                    to_address: req.to_address,
+                },
+            )
+        }
         Err(e) => fail(e),
     }
 }
@@ -825,11 +849,13 @@ pub struct FxReserveRequest {
     pub rate_numerator: u128,
     pub rate_denominator: u128,
     pub fee_bps: u128,
+    pub counterparty_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct FxCaptureRequest {
-    pub pending: PendingFxSettlement,
+    pub hold_transfer_id: Option<Uuid>,
+    pub pending: Option<PendingFxSettlement>,
     pub platform_fee_id: Option<Uuid>,
 }
 
@@ -838,20 +864,30 @@ pub struct FxReverseRequest {
     pub hold_transfer_id: Uuid,
 }
 
-async fn iso20022_pacs009_handler(Json(msg): Json<Pacs009InstitutionTransfer>) -> impl IntoResponse {
+async fn iso20022_pacs009_handler(
+    State(state): State<Arc<AppState>>,
+    Json(msg): Json<Pacs009InstitutionTransfer>,
+) -> ApiResult<Iso20022XmlResponse> {
     if let Err(e) = msg.validate() {
-        return (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string())));
+        return fail(e);
     }
-    (
-        StatusCode::OK,
-        Json(ApiResponse::ok(Iso20022XmlResponse { xml: msg.to_xml() })),
-    )
+    let combined_party = format!("{} {}", msg.instructing_bic, msg.instructed_bic);
+    if let Err(resp) = screen(
+        &state,
+        Uuid::nil(),
+        msg.currency,
+        msg.settlement_amount,
+        Some(combined_party.as_str()),
+    ) {
+        return resp;
+    }
+    ok(StatusCode::OK, Iso20022XmlResponse { xml: msg.to_xml() })
 }
 
 async fn fx_reserve_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<FxReserveRequest>,
-) -> impl IntoResponse {
+) -> ApiResult<PendingFxSettlement> {
     let route = CrossBorderRoute::new(
         req.source_currency,
         req.target_currency,
@@ -859,6 +895,18 @@ async fn fx_reserve_handler(
         req.rate_denominator,
         req.fee_bps,
     );
+    if let Err(e) = route.validate() {
+        return fail(e);
+    }
+    if let Err(resp) = screen(
+        &state,
+        req.merchant_account_id,
+        req.source_currency,
+        Amount(req.inbound_amount),
+        req.counterparty_name.as_deref(),
+    ) {
+        return resp;
+    }
     let router = PaymentRouter::new(&state.ledger);
     match router.reserve_cross_border_settlement(
         req.inbound_nostro_id,
@@ -866,46 +914,95 @@ async fn fx_reserve_handler(
         Amount(req.inbound_amount),
         &route,
     ) {
-        Ok(pending) => (StatusCode::CREATED, Json(ApiResponse::ok(pending))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+        Ok(pending) => {
+            state
+                .pending_fx
+                .lock()
+                .insert(pending.hold_transfer_id, pending.clone());
+            ok(StatusCode::CREATED, pending)
+        }
+        Err(e) => fail(e),
     }
 }
 
 async fn fx_capture_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<FxCaptureRequest>,
-) -> impl IntoResponse {
+) -> ApiResult<Transfer> {
+    let hold_id = match req
+        .hold_transfer_id
+        .or_else(|| req.pending.as_ref().map(|p| p.hold_transfer_id))
+    {
+        Some(id) => id,
+        None => {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "hold_transfer_id is required to capture an FX settlement",
+            )
+        }
+    };
+    let pending = match state.pending_fx.lock().get(&hold_id).cloned() {
+        Some(p) => p,
+        None => {
+            return failure(
+                StatusCode::NOT_FOUND,
+                "pending FX settlement not found on server",
+            )
+        }
+    };
     let router = PaymentRouter::new(&state.ledger);
-    match router.capture_cross_border_settlement(&req.pending, req.platform_fee_id) {
-        Ok(transfer) => (StatusCode::OK, Json(ApiResponse::ok(transfer))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+    match router.capture_cross_border_settlement(&pending, req.platform_fee_id) {
+        Ok(transfer) => {
+            state.pending_fx.lock().remove(&hold_id);
+            state.metrics.fx_settlements_total.fetch_add(1, Ordering::Relaxed);
+            state.metrics.transfers_total.fetch_add(1, Ordering::Relaxed);
+            ok(StatusCode::OK, transfer)
+        }
+        Err(e) => fail(e),
     }
 }
 
 async fn fx_reverse_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<FxReverseRequest>,
-) -> impl IntoResponse {
+) -> ApiResult<Transfer> {
     let router = PaymentRouter::new(&state.ledger);
     match router.reverse_cross_border_settlement(req.hold_transfer_id) {
-        Ok(transfer) => (StatusCode::OK, Json(ApiResponse::ok(transfer))),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(ApiResponse::err(e.to_string()))),
+        Ok(transfer) => {
+            state.pending_fx.lock().remove(&req.hold_transfer_id);
+            ok(StatusCode::OK, transfer)
+        }
+        Err(e) => fail(e),
     }
 }
 
 async fn reconciliation_report_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state
+        .metrics
+        .reconciliation_runs_total
+        .fetch_add(1, Ordering::Relaxed);
+    {
+        let cache = state.reconciliation_cache.lock();
+        if let Some((at, ref report)) = *cache {
+            if at.elapsed() < RECONCILIATION_CACHE_TTL {
+                return (StatusCode::OK, Json(ApiResponse::ok(report.clone())));
+            }
+        }
+    }
     let report = generate_reconciliation_report(&state.ledger);
+    *state.reconciliation_cache.lock() = Some((Instant::now(), report.clone()));
     (StatusCode::OK, Json(ApiResponse::ok(report)))
 }
 
 async fn prometheus_metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let reg = MetricsRegistry::new();
-    reg.transfers_total
-        .store(state.ledger.transfer_count() as u64, Ordering::Relaxed);
+    state.metrics.transfers_total.store(
+        state.ledger.committed_transfer_count() as u64,
+        Ordering::Relaxed,
+    );
     (
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4")],
-        reg.render_prometheus(),
+        state.metrics.render_prometheus(),
     )
 }
 
@@ -931,14 +1028,18 @@ pub fn authorize_headers(
         .get("X-PaySwitch-Signature")
         .and_then(|v| v.to_str().ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    auth.verify_request(key_id, ts, method, path, body, sig, required_role)
-        .map_err(|_| StatusCode::FORBIDDEN)
+    auth.verify_request_classified(key_id, ts, method, path, body, sig, required_role)
+        .map_err(|(kind, _)| match kind {
+            AuthFailureKind::Unauthorized => StatusCode::UNAUTHORIZED,
+            AuthFailureKind::Forbidden => StatusCode::FORBIDDEN,
+        })
 }
 
 #[derive(Clone)]
 pub struct SecurityMiddlewareState {
     pub auth: Arc<AuthRegistry>,
     pub limiter: Option<Arc<RateLimiter>>,
+    pub metrics: Arc<MetricsRegistry>,
 }
 
 async fn auth_rate_limit_middleware(
@@ -947,7 +1048,7 @@ async fn auth_rate_limit_middleware(
     next: Next,
 ) -> Result<axum::response::Response, StatusCode> {
     let path = req.uri().path().to_string();
-    if path == "/health" || path == "/metrics" {
+    if path == "/health" {
         return Ok(next.run(req).await);
     }
 
@@ -960,31 +1061,41 @@ async fn auth_rate_limit_middleware(
     let (parts, body) = req.into_parts();
     let bytes = to_bytes(body, 2 * 1024 * 1024)
         .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
 
-    let key_id = parts
-        .headers
-        .get("X-PaySwitch-Key-Id")
-        .and_then(|v| v.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    // Authenticate and verify signature BEFORE touching the rate-limiter bucket so an
+    // unauthenticated attacker cannot exhaust a victim's quota or bloat the bucket map.
+    if let Err(status) = authorize_headers(&sec.auth, &parts.headers, &method, &path, &bytes, required_role) {
+        sec.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        return Err(status);
+    }
 
     if let Some(ref lim) = sec.limiter {
-        if !lim.check_and_increment(key_id) {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+        if let Some(key_id) = parts
+            .headers
+            .get("X-PaySwitch-Key-Id")
+            .and_then(|v| v.to_str().ok())
+        {
+            if !lim.check_and_increment(key_id) {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
         }
     }
 
-    authorize_headers(&sec.auth, &parts.headers, &method, &path, &bytes, required_role)?;
     let rebuilt = Request::from_parts(parts, axum::body::Body::from(bytes));
     Ok(next.run(rebuilt).await)
 }
 
-/// Builds an Axum router with enforced HMAC-SHA256 signing, RBAC, and optional rate limiting on `/api/v1/*`.
+/// Builds an Axum router with enforced HMAC-SHA256 signing, RBAC, and optional rate limiting.
 pub fn create_protected_router(
     state: Arc<AppState>,
     auth: Arc<AuthRegistry>,
     limiter: Option<Arc<RateLimiter>>,
 ) -> Router {
-    let sec = SecurityMiddlewareState { auth, limiter };
+    let sec = SecurityMiddlewareState {
+        auth,
+        limiter,
+        metrics: state.metrics.clone(),
+    };
     create_router(state).layer(middleware::from_fn_with_state(sec, auth_rate_limit_middleware))
 }

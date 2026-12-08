@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::adapters::transport::{BitcoindRpcClient, EvmJsonRpcClient};
@@ -16,6 +16,10 @@ pub enum SettlementJob {
         required_confirmations: u32,
         attempts: u32,
         max_attempts: u32,
+        #[serde(default)]
+        expected_address: Option<String>,
+        #[serde(default)]
+        expected_amount_sats: Option<u64>,
     },
     EvmHoldConfirmation {
         hold_transfer_id: Uuid,
@@ -23,9 +27,71 @@ pub enum SettlementJob {
         required_confirmations: u64,
         attempts: u32,
         max_attempts: u32,
+        #[serde(default)]
+        expected_to: Option<String>,
     },
 }
 
+fn btc_vout_matches(result: &Value, expected_addr: Option<&str>, expected_sats: Option<u64>) -> bool {
+    if expected_addr.is_none() && expected_sats.is_none() {
+        return true;
+    }
+    let Some(vouts) = result["vout"].as_array() else {
+        return false;
+    };
+    vouts.iter().any(|vout| {
+        let addr_ok = match expected_addr {
+            None => true,
+            Some(target) => {
+                let single = vout["scriptPubKey"]["address"].as_str() == Some(target);
+                let multi = vout["scriptPubKey"]["addresses"]
+                    .as_array()
+                    .map(|arr| arr.iter().any(|a| a.as_str() == Some(target)))
+                    .unwrap_or(false);
+                single || multi
+            }
+        };
+        let amt_ok = match expected_sats {
+            None => true,
+            Some(min_sats) => vout["value"]
+                .as_f64()
+                .map(|btc| (btc * 100_000_000.0).round() as u64 >= min_sats)
+                .unwrap_or(false),
+        };
+        addr_ok && amt_ok
+    })
+}
+
+fn evm_receipt_matches_to(receipt: &Value, expected_to: Option<&str>) -> bool {
+    let Some(target) = expected_to else {
+        return true;
+    };
+    if receipt["to"]
+        .as_str()
+        .map(|s| s.eq_ignore_ascii_case(target))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    receipt["logs"]
+        .as_array()
+        .map(|logs| {
+            logs.iter().any(|log| {
+                log["address"]
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case(target))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn parse_hex_u64(v: &Value) -> Option<u64> {
+    v.as_str()
+        .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+}
+
+#[derive(Default)]
 pub struct SettlementQueue {
     pending: Mutex<VecDeque<SettlementJob>>,
     dead_letters: Mutex<Vec<SettlementJob>>,
@@ -33,10 +99,7 @@ pub struct SettlementQueue {
 
 impl SettlementQueue {
     pub fn new() -> Self {
-        Self {
-            pending: Mutex::new(VecDeque::new()),
-            dead_letters: Mutex::new(Vec::new()),
-        }
+        Self::default()
     }
 
     pub fn enqueue(&self, job: SettlementJob) {
@@ -56,6 +119,10 @@ impl SettlementQueue {
     }
 
     /// Processes all currently queued confirmation jobs using the supplied RPC clients.
+    ///
+    /// - Never aborts the tick on a single job failure; failed/mismatched jobs go to dead-letter.
+    /// - Never auto-voids on RPC/network errors or missing transactions (requires manual review).
+    /// - Computes EVM confirmations from `eth_blockNumber - receipt.blockNumber + 1`.
     pub async fn process_tick(
         &self,
         ledger: &Ledger,
@@ -75,27 +142,47 @@ impl SettlementQueue {
                     required_confirmations,
                     attempts,
                     max_attempts,
+                    expected_address,
+                    expected_amount_sats,
                 } => {
-                    let confs = if let Some(client) = btc_client {
-                        client
-                            .call("getrawtransaction", json!([txid, true]), 1)
-                            .await
-                            .ok()
-                            .and_then(|v| v["result"]["confirmations"].as_u64())
-                            .unwrap_or(0) as u32
-                    } else {
-                        0
+                    let rpc_res = match btc_client {
+                        Some(client) => client.call("getrawtransaction", json!([txid, true]), 1).await,
+                        None => Err(PaySwitchError::InvalidRailRequest("no btc_client".into())),
                     };
-                    if confs >= *required_confirmations {
-                        ledger.commit_hold(*hold_transfer_id)?;
-                        committed += 1;
-                    } else {
-                        *attempts += 1;
-                        if *attempts >= *max_attempts {
-                            let _ = ledger.void_hold(*hold_transfer_id);
-                            self.dead_letters.lock().push(job);
-                        } else {
-                            self.pending.lock().push_back(job);
+                    match rpc_res {
+                        Ok(v) if !v["result"].is_null() => {
+                            let confs = v["result"]["confirmations"].as_u64().unwrap_or(0) as u32;
+                            if confs >= *required_confirmations {
+                                if !btc_vout_matches(
+                                    &v["result"],
+                                    expected_address.as_deref(),
+                                    *expected_amount_sats,
+                                ) {
+                                    // Payout destination/amount mismatch: move to dead-letter without committing.
+                                    self.dead_letters.lock().push(job);
+                                } else if ledger.commit_hold(*hold_transfer_id).is_ok() {
+                                    committed += 1;
+                                } else {
+                                    self.dead_letters.lock().push(job);
+                                }
+                            } else {
+                                *attempts += 1;
+                                if *attempts >= *max_attempts {
+                                    let _ = ledger.void_hold(*hold_transfer_id);
+                                    self.dead_letters.lock().push(job);
+                                } else {
+                                    self.pending.lock().push_back(job);
+                                }
+                            }
+                        }
+                        _ => {
+                            // RPC failure or tx not found yet: never auto-void (could confirm later -> double-spend).
+                            *attempts += 1;
+                            if *attempts >= *max_attempts {
+                                self.dead_letters.lock().push(job);
+                            } else {
+                                self.pending.lock().push_back(job);
+                            }
                         }
                     }
                 }
@@ -105,33 +192,66 @@ impl SettlementQueue {
                     required_confirmations,
                     attempts,
                     max_attempts,
+                    expected_to,
                 } => {
-                    let ok = if let Some(client) = evm_client {
-                        client
-                            .get_transaction_receipt(tx_hash)
-                            .await
-                            .ok()
-                            .map(|v| {
-                                let status_ok = v["result"]["status"].as_str() == Some("0x1");
-                                let confs = v["result"]["confirmations"]
-                                    .as_u64()
-                                    .unwrap_or(if status_ok { *required_confirmations } else { 0 });
-                                status_ok && confs >= *required_confirmations
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
+                    let rpc_res = match evm_client {
+                        Some(client) => {
+                            let tip_res = client.get_block_number().await;
+                            let rec_res = client.get_transaction_receipt(tx_hash).await;
+                            match (tip_res, rec_res) {
+                                (Ok(tip), Ok(rec)) => Ok((tip, rec)),
+                                (Err(e), _) | (_, Err(e)) => Err(e),
+                            }
+                        }
+                        None => Err(PaySwitchError::InvalidRailRequest("no evm_client".into())),
                     };
-                    if ok {
-                        ledger.commit_hold(*hold_transfer_id)?;
-                        committed += 1;
-                    } else {
-                        *attempts += 1;
-                        if *attempts >= *max_attempts {
-                            let _ = ledger.void_hold(*hold_transfer_id);
-                            self.dead_letters.lock().push(job);
-                        } else {
-                            self.pending.lock().push_back(job);
+                    match rpc_res {
+                        Ok((tip_block, v)) if !v["result"].is_null() => {
+                            let receipt = &v["result"];
+                            let status = receipt["status"].as_str();
+                            if status == Some("0x0") {
+                                // Explicitly reverted on-chain: safe to void hold.
+                                let _ = ledger.void_hold(*hold_transfer_id);
+                                self.dead_letters.lock().push(job);
+                            } else if status == Some("0x1") {
+                                let confs = parse_hex_u64(&receipt["blockNumber"])
+                                    .filter(|&tx_blk| tip_block >= tx_blk)
+                                    .map(|tx_blk| tip_block - tx_blk + 1)
+                                    .unwrap_or(0);
+                                if confs >= *required_confirmations {
+                                    if !evm_receipt_matches_to(receipt, expected_to.as_deref()) {
+                                        self.dead_letters.lock().push(job);
+                                    } else if ledger.commit_hold(*hold_transfer_id).is_ok() {
+                                        committed += 1;
+                                    } else {
+                                        self.dead_letters.lock().push(job);
+                                    }
+                                } else {
+                                    *attempts += 1;
+                                    if *attempts >= *max_attempts {
+                                        // Low confirmations: dead-letter for manual review without voiding.
+                                        self.dead_letters.lock().push(job);
+                                    } else {
+                                        self.pending.lock().push_back(job);
+                                    }
+                                }
+                            } else {
+                                *attempts += 1;
+                                if *attempts >= *max_attempts {
+                                    self.dead_letters.lock().push(job);
+                                } else {
+                                    self.pending.lock().push_back(job);
+                                }
+                            }
+                        }
+                        _ => {
+                            // RPC error or receipt not mined yet: dead-letter without voiding.
+                            *attempts += 1;
+                            if *attempts >= *max_attempts {
+                                self.dead_letters.lock().push(job);
+                            } else {
+                                self.pending.lock().push_back(job);
+                            }
                         }
                     }
                 }

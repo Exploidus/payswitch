@@ -134,20 +134,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let hmac_admin = std::env::var("PAYSWITCH_AUTH_KEY_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .zip(
+            std::env::var("PAYSWITCH_AUTH_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        );
+    let hmac_operator = std::env::var("PAYSWITCH_OPERATOR_KEY_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .zip(
+            std::env::var("PAYSWITCH_OPERATOR_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        );
+    let hmac_auditor = std::env::var("PAYSWITCH_AUDITOR_KEY_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .zip(
+            std::env::var("PAYSWITCH_AUDITOR_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        );
+    let has_hmac_auth = hmac_admin.is_some() || hmac_operator.is_some() || hmac_auditor.is_some();
+
     let bind_ip: IpAddr = std::env::var("PAYSWITCH_BIND")
         .unwrap_or_else(|_| "127.0.0.1".to_string())
         .parse()
         .map_err(|e| format!("invalid PAYSWITCH_BIND: {}", e))?;
-    if api_key.is_none() && !bind_ip.is_loopback() {
+    if api_key.is_none() && !has_hmac_auth && !bind_ip.is_loopback() {
         return Err(
-            "refusing to listen on a non-loopback address without PAYSWITCH_API_KEY: \
+            "refusing to listen on a non-loopback address without PAYSWITCH_API_KEY or HMAC auth: \
              the API can move money and is unauthenticated"
                 .into(),
         );
     }
-    if api_key.is_none() {
+    if api_key.is_none() && !has_hmac_auth {
         warn!(
-            "PAYSWITCH_API_KEY is not set: API is UNAUTHENTICATED and only reachable from loopback"
+            "Neither PAYSWITCH_API_KEY nor HMAC auth is set: API is UNAUTHENTICATED and only reachable from loopback"
         );
     }
 
@@ -177,12 +203,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state = Arc::new(state);
-    let app = if let (Ok(key_id), Ok(secret)) = (
-        std::env::var("PAYSWITCH_AUTH_KEY_ID"),
-        std::env::var("PAYSWITCH_AUTH_SECRET"),
-    ) {
+    let app = if has_hmac_auth {
         let auth = Arc::new(AuthRegistry::new(300));
-        auth.register_key(key_id, secret.into_bytes(), ApiRole::Admin);
+        if let Some((key_id, secret)) = hmac_admin {
+            if secret.len() < MIN_API_KEY_LEN {
+                return Err(format!(
+                    "PAYSWITCH_AUTH_SECRET must be at least {} characters",
+                    MIN_API_KEY_LEN
+                )
+                .into());
+            }
+            auth.register_key(key_id, secret.into_bytes(), ApiRole::Admin);
+        }
+        if let Some((key_id, secret)) = hmac_operator {
+            if secret.len() < MIN_API_KEY_LEN {
+                return Err(format!(
+                    "PAYSWITCH_OPERATOR_SECRET must be at least {} characters",
+                    MIN_API_KEY_LEN
+                )
+                .into());
+            }
+            auth.register_key(key_id, secret.into_bytes(), ApiRole::Operator);
+        }
+        if let Some((key_id, secret)) = hmac_auditor {
+            if secret.len() < MIN_API_KEY_LEN {
+                return Err(format!(
+                    "PAYSWITCH_AUDITOR_SECRET must be at least {} characters",
+                    MIN_API_KEY_LEN
+                )
+                .into());
+            }
+            auth.register_key(key_id, secret.into_bytes(), ApiRole::Auditor);
+        }
         let limiter = Arc::new(RateLimiter::new(1000, 60));
         info!("HMAC-SHA256 API authentication and rate limiting ENABLED.");
         create_protected_router(state, auth, Some(limiter))
