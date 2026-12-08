@@ -6,6 +6,7 @@ RUN apk add --no-cache musl-dev
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY benches ./benches
 
 RUN cargo build --release --bin payswitch-node
 
@@ -18,10 +19,12 @@ RUN apk add --no-cache ca-certificates tzdata && \
 WORKDIR /home/payswitch
 COPY --from=builder /app/target/release/payswitch-node /usr/local/bin/payswitch-node
 
-RUN chown -R payswitch:payswitch /home/payswitch
+RUN mkdir -p /home/payswitch/data && chown -R payswitch:payswitch /home/payswitch
 USER payswitch
 
 ENV PORT=8080
+# Inside a container the API must listen on all interfaces; PAYSWITCH_API_KEY is then mandatory.
+ENV PAYSWITCH_BIND=0.0.0.0
 ENV PAYSWITCH_WAL_PATH=/home/payswitch/data/payswitch.wal
 VOLUME ["/home/payswitch/data"]
 

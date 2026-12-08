@@ -1,22 +1,27 @@
 // Copyright (C) 2026 Rahad Bhuiya (Exploidus Labs) <rahadbhuiya2021@gmail.com>
 // Licensed under the GNU AGPL-3.0-or-later with Dual Commercial Licensing terms.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
 use crc32fast::Hasher as Crc32Hasher;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
 use crate::ledger::{AccountType, Amount, Transfer};
-use uuid::Uuid;
 
 const WAL_MAGIC: &[u8; 4] = b"PSWL";
-const WAL_VERSION: u16 = 1;
+/// Version 2: the CRC-32 now covers the length prefix as well as the payload.
+const WAL_VERSION: u16 = 2;
+const HEADER_LEN: usize = 6;
+const FRAME_HEADER_LEN: usize = 8;
+/// Upper bound for a single record; anything larger is treated as corruption.
+const MAX_RECORD_LEN: usize = 16 * 1024 * 1024;
 
-/// A serialized operation recorded in the Write-Ahead Log before in-memory execution.
+/// A serialized operation recorded in the Write-Ahead Log before it is applied in memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WalRecord {
     CreateAccount {
@@ -29,138 +34,338 @@ pub enum WalRecord {
         amount: Amount,
         currency: Currency,
     },
+    CreditInboundWithKey {
+        key: String,
+        account_id: Uuid,
+        amount: Amount,
+        currency: Currency,
+    },
+    /// A committed transfer, recorded exactly as executed (id, timestamp and hashes included).
     Transfer(Transfer),
+    TransferWithKey {
+        key: String,
+        transfer: Transfer,
+    },
+    /// Several committed legs from one debit account, applied atomically.
+    Batch(Vec<Transfer>),
+    /// A pending hold (reservation).
+    Hold(Transfer),
+    CommitHold {
+        transfer_id: Uuid,
+    },
+    VoidHold {
+        transfer_id: Uuid,
+    },
+    SetAccountActive {
+        id: Uuid,
+        active: bool,
+    },
+}
+
+struct Inner {
+    file: File,
+    /// Length in bytes of the valid log; used to roll back a failed append.
+    len: u64,
 }
 
 /// Durable, crash-consistent Write-Ahead Log backed by an append-only binary file.
+///
+/// Frame layout: `[len: u32 BE][crc32(len || payload): u32 BE][payload: JSON]`.
 pub struct WriteAheadLog {
     path: PathBuf,
-    writer: Mutex<BufWriter<File>>,
+    inner: Mutex<Inner>,
+}
+
+fn io_err(ctx: &str, e: std::io::Error) -> PaySwitchError {
+    PaySwitchError::Internal(format!("{}: {}", ctx, e))
+}
+
+fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn frame_crc(len_bytes: &[u8], payload: &[u8]) -> u32 {
+    let mut h = Crc32Hasher::new();
+    h.update(len_bytes);
+    h.update(payload);
+    h.finalize()
+}
+
+fn write_header(file: &mut File) -> Result<(), PaySwitchError> {
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(WAL_MAGIC);
+    header.extend_from_slice(&WAL_VERSION.to_be_bytes());
+    file.write_all(&header)
+        .map_err(|e| io_err("Failed to write WAL header", e))?;
+    file.sync_data()
+        .map_err(|e| io_err("Failed to sync WAL header", e))
+}
+
+fn check_header(bytes: &[u8]) -> Result<(), PaySwitchError> {
+    if bytes.len() < HEADER_LEN || &bytes[..4] != WAL_MAGIC {
+        return Err(PaySwitchError::Internal(
+            "Invalid WAL magic signature".into(),
+        ));
+    }
+    let version = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if version != WAL_VERSION {
+        return Err(PaySwitchError::Internal(format!(
+            "Unsupported WAL version {} (expected {})",
+            version, WAL_VERSION
+        )));
+    }
+    Ok(())
 }
 
 impl WriteAheadLog {
     /// Opens or creates a Write-Ahead Log at the specified path.
+    ///
+    /// The file is opened in append mode, so new records always land after the
+    /// existing ones. An existing file's header is validated.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, PaySwitchError> {
         let path_buf = path.as_ref().to_path_buf();
-        let file_exists = path_buf.exists();
 
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .open(&path_buf)
-            .map_err(|e| PaySwitchError::Internal(format!("Failed to open WAL file: {}", e)))?;
+            .map_err(|e| io_err("Failed to open WAL file", e))?;
 
-        let mut writer = BufWriter::new(file);
+        let mut len = file
+            .metadata()
+            .map_err(|e| io_err("Failed to stat WAL file", e))?
+            .len();
 
-        if !file_exists || path_buf.metadata().map(|m| m.len() == 0).unwrap_or(true) {
-            // Write WAL header: MAGIC (4 bytes) + VERSION (2 bytes)
-            writer
-                .write_all(WAL_MAGIC)
-                .map_err(|e| PaySwitchError::Internal(format!("Failed to write WAL magic: {}", e)))?;
-            writer
-                .write_all(&WAL_VERSION.to_be_bytes())
-                .map_err(|e| PaySwitchError::Internal(format!("Failed to write WAL version: {}", e)))?;
-            writer
-                .flush()
-                .map_err(|e| PaySwitchError::Internal(format!("Failed to flush WAL header: {}", e)))?;
+        if len < HEADER_LEN as u64 {
+            // New file, or a crash while the header itself was being written:
+            // no record can exist yet, so (re)initialise.
+            file.set_len(0)
+                .map_err(|e| io_err("Failed to reset WAL file", e))?;
+            write_header(&mut file)?;
+            len = HEADER_LEN as u64;
+        } else {
+            let mut head = [0u8; HEADER_LEN];
+            File::open(&path_buf)
+                .and_then(|mut f| f.read_exact(&mut head))
+                .map_err(|e| io_err("Failed to read WAL header", e))?;
+            check_header(&head)?;
         }
 
         Ok(Self {
             path: path_buf,
-            writer: Mutex::new(writer),
+            inner: Mutex::new(Inner { file, len }),
         })
     }
 
-    /// Appends a record to the WAL and flushes to disk with CRC-32 integrity verification.
+    /// Appends a record and forces it to stable storage (`fdatasync`) before returning.
     pub fn append(&self, record: &WalRecord) -> Result<(), PaySwitchError> {
         let payload = serde_json::to_vec(record)
             .map_err(|e| PaySwitchError::Internal(format!("Serialization error: {}", e)))?;
+        if payload.len() > MAX_RECORD_LEN {
+            return Err(PaySwitchError::Internal("WAL record too large".into()));
+        }
 
-        let payload_len = payload.len() as u32;
+        let len_bytes = (payload.len() as u32).to_be_bytes();
+        let checksum = frame_crc(&len_bytes, &payload);
 
-        let mut crc_hasher = Crc32Hasher::new();
-        crc_hasher.update(&payload);
-        let checksum = crc_hasher.finalize();
+        // Single contiguous write so a crash can only leave a torn tail, never an interleaved frame.
+        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&len_bytes);
+        frame.extend_from_slice(&checksum.to_be_bytes());
+        frame.extend_from_slice(&payload);
 
-        let mut writer = self.writer.lock();
-
-        // Record framing: [Length: 4 bytes][CRC32: 4 bytes][Payload bytes]
-        writer
-            .write_all(&payload_len.to_be_bytes())
-            .map_err(|e| PaySwitchError::Internal(format!("WAL write length failed: {}", e)))?;
-        writer
-            .write_all(&checksum.to_be_bytes())
-            .map_err(|e| PaySwitchError::Internal(format!("WAL write checksum failed: {}", e)))?;
-        writer
-            .write_all(&payload)
-            .map_err(|e| PaySwitchError::Internal(format!("WAL write payload failed: {}", e)))?;
-
-        writer
-            .flush()
-            .map_err(|e| PaySwitchError::Internal(format!("WAL fsync failed: {}", e)))?;
-
-        Ok(())
+        let mut inner = self.inner.lock();
+        let pos = inner.len;
+        let result = inner
+            .file
+            .seek(SeekFrom::Start(pos))
+            .and_then(|_| inner.file.write_all(&frame))
+            .and_then(|_| inner.file.sync_data());
+        match result {
+            Ok(()) => {
+                inner.len += frame.len() as u64;
+                Ok(())
+            }
+            Err(e) => {
+                // Best effort: drop any partial frame so later appends stay well-formed.
+                let valid_len = inner.len;
+                let _ = inner.file.set_len(valid_len);
+                Err(io_err("WAL append failed", e))
+            }
+        }
     }
 
     /// Replays the WAL from the start and returns all valid records.
+    ///
+    /// A torn or corrupt *final* record (an interrupted append) is discarded and the
+    /// file is truncated to the last good record. Corruption anywhere else is an error.
     pub fn recover(&self) -> Result<Vec<WalRecord>, PaySwitchError> {
-        let file = File::open(&self.path)
-            .map_err(|e| PaySwitchError::Internal(format!("Failed to open WAL for replay: {}", e)))?;
-        let mut reader = BufReader::new(file);
-
-        let mut magic = [0u8; 4];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| PaySwitchError::Internal(format!("WAL read magic failed: {}", e)))?;
-        if &magic != WAL_MAGIC {
-            return Err(PaySwitchError::Internal("Invalid WAL magic signature".into()));
-        }
-
-        let mut version_bytes = [0u8; 2];
-        reader
-            .read_exact(&mut version_bytes)
-            .map_err(|e| PaySwitchError::Internal(format!("WAL read version failed: {}", e)))?;
+        let mut inner = self.inner.lock();
+        let data =
+            std::fs::read(&self.path).map_err(|e| io_err("Failed to read WAL for replay", e))?;
+        check_header(&data)?;
 
         let mut records = Vec::new();
+        let mut pos = HEADER_LEN;
+        let mut valid_end = HEADER_LEN;
 
-        loop {
-            let mut len_bytes = [0u8; 4];
-            match reader.read_exact(&mut len_bytes) {
-                Ok(_) => (),
-                Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(PaySwitchError::Internal(format!("WAL read error: {}", e))),
+        while pos < data.len() {
+            if data.len() - pos < FRAME_HEADER_LEN {
+                break; // torn frame header
             }
-
-            let len = u32::from_be_bytes(len_bytes) as usize;
-
-            let mut checksum_bytes = [0u8; 4];
-            reader
-                .read_exact(&mut checksum_bytes)
-                .map_err(|e| PaySwitchError::Internal(format!("WAL checksum read failed: {}", e)))?;
-            let expected_checksum = u32::from_be_bytes(checksum_bytes);
-
-            let mut payload = vec![0u8; len];
-            reader
-                .read_exact(&mut payload)
-                .map_err(|e| PaySwitchError::Internal(format!("WAL payload read failed: {}", e)))?;
-
-            let mut crc_hasher = Crc32Hasher::new();
-            crc_hasher.update(&payload);
-            let calculated_checksum = crc_hasher.finalize();
-
-            if calculated_checksum != expected_checksum {
+            let len = be_u32(&data[pos..pos + 4]) as usize;
+            let expected = be_u32(&data[pos + 4..pos + 8]);
+            if len > MAX_RECORD_LEN {
                 return Err(PaySwitchError::Internal(format!(
-                    "WAL record corruption detected! Checksum mismatch: expected {}, got {}",
-                    expected_checksum, calculated_checksum
+                    "WAL corruption: implausible record length {} at offset {}",
+                    len, pos
                 )));
             }
-
-            let record: WalRecord = serde_json::from_slice(&payload)
-                .map_err(|e| PaySwitchError::Internal(format!("WAL deserialization failed: {}", e)))?;
+            let body_start = pos + FRAME_HEADER_LEN;
+            if data.len() - body_start < len {
+                break; // torn payload
+            }
+            let payload = &data[body_start..body_start + len];
+            let actual = frame_crc(&data[pos..pos + 4], payload);
+            if actual != expected {
+                if body_start + len == data.len() {
+                    break; // last record never fully hit the disk
+                }
+                return Err(PaySwitchError::Internal(format!(
+                    "WAL record corruption detected at offset {}! Checksum mismatch: expected {}, got {}",
+                    pos, expected, actual
+                )));
+            }
+            let record: WalRecord = serde_json::from_slice(payload).map_err(|e| {
+                PaySwitchError::Internal(format!(
+                    "WAL deserialization failed at offset {}: {}",
+                    pos, e
+                ))
+            })?;
             records.push(record);
+            pos = body_start + len;
+            valid_end = pos;
         }
+
+        if valid_end < data.len() {
+            tracing::warn!(
+                "WAL has {} trailing bytes from an interrupted write; truncating to {}",
+                data.len() - valid_end,
+                valid_end
+            );
+            inner
+                .file
+                .set_len(valid_end as u64)
+                .map_err(|e| io_err("Failed to truncate torn WAL tail", e))?;
+            inner
+                .file
+                .sync_data()
+                .map_err(|e| io_err("Failed to sync truncated WAL", e))?;
+        }
+        inner.len = valid_end as u64;
 
         Ok(records)
     }
+
+    /// Writes a HMAC-SHA256 signed ledger snapshot to `<wal_path>.snapshot.json`.
+    pub fn write_signed_snapshot(
+        &self,
+        accounts: Vec<crate::ledger::Account>,
+        merkle_tip: [u8; 32],
+        signing_key: &[u8],
+    ) -> Result<PathBuf, PaySwitchError> {
+        let payload = SnapshotPayload {
+            accounts,
+            merkle_tip,
+            created_at: chrono::Utc::now(),
+        };
+        let raw = serde_json::to_vec(&payload)
+            .map_err(|e| PaySwitchError::Internal(format!("Snapshot serialize failed: {}", e)))?;
+        let signature_hex = crate::adapters::instant_mfs::hmac_sha256_hex(signing_key, &raw);
+        let signed = SignedLedgerSnapshot {
+            payload_json: String::from_utf8(raw)
+                .map_err(|e| PaySwitchError::Internal(format!("UTF-8 snapshot error: {}", e)))?,
+            signature_hex,
+        };
+        let snap_path = self.path.with_extension("snapshot.json");
+        let snap_bytes = serde_json::to_vec_pretty(&signed)
+            .map_err(|e| PaySwitchError::Internal(format!("Signed snapshot encode failed: {}", e)))?;
+        std::fs::write(&snap_path, snap_bytes)
+            .map_err(|e| PaySwitchError::Internal(format!("Failed to write snapshot: {}", e)))?;
+        Ok(snap_path)
+    }
+
+    /// Loads and verifies an HMAC-SHA256 signed ledger snapshot.
+    pub fn load_signed_snapshot(
+        &self,
+        signing_key: &[u8],
+    ) -> Result<SnapshotPayload, PaySwitchError> {
+        let snap_path = self.path.with_extension("snapshot.json");
+        let raw = std::fs::read(&snap_path)
+            .map_err(|e| PaySwitchError::Internal(format!("Failed to read snapshot: {}", e)))?;
+        let signed: SignedLedgerSnapshot = serde_json::from_slice(&raw)
+            .map_err(|e| PaySwitchError::Internal(format!("Snapshot decode failed: {}", e)))?;
+        if !crate::adapters::instant_mfs::verify_hmac_sha256_hex(
+            signing_key,
+            signed.payload_json.as_bytes(),
+            &signed.signature_hex,
+        ) {
+            return Err(PaySwitchError::Internal(
+                "Signed snapshot HMAC-SHA256 verification failed".into(),
+            ));
+        }
+        serde_json::from_str(&signed.payload_json)
+            .map_err(|e| PaySwitchError::Internal(format!("Snapshot payload decode failed: {}", e)))
+    }
+
+    /// Compacts the WAL file back to a fresh header after a signed snapshot has been persisted.
+    pub fn compact(&self) -> Result<(), PaySwitchError> {
+        let mut inner = self.inner.lock();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .map_err(|e| PaySwitchError::Internal(format!("WAL truncate failed: {}", e)))?;
+        write_header(&mut file)?;
+        inner.file = file;
+        inner.len = HEADER_LEN as u64;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotPayload {
+    pub accounts: Vec<crate::ledger::Account>,
+    pub merkle_tip: [u8; 32],
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedLedgerSnapshot {
+    pub payload_json: String,
+    pub signature_hex: String,
+}
+
+/// Applies a slice of WAL records sequentially to a ledger.
+pub fn replay_wal_records(ledger: &crate::ledger::Ledger, records: &[WalRecord]) {
+    for record in records {
+        let _ = ledger.apply_wal_record(record.clone());
+    }
+}
+
+/// Boots a `Ledger` from any verified signed snapshot followed by remaining WAL records.
+pub fn boot_ledger_from_wal<P: AsRef<Path>>(
+    wal_path: P,
+    snapshot_key: &[u8],
+) -> Result<(crate::ledger::Ledger, WriteAheadLog), PaySwitchError> {
+    let wal = WriteAheadLog::open(wal_path)?;
+    let ledger = crate::ledger::Ledger::new();
+    if let Ok(snap) = wal.load_signed_snapshot(snapshot_key) {
+        ledger.restore_snapshot(snap.accounts, snap.merkle_tip);
+    }
+    let records = wal.recover()?;
+    replay_wal_records(&ledger, &records);
+    Ok((ledger, wal))
 }

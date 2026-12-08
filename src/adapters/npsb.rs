@@ -60,25 +60,39 @@ impl DomesticSettlementInstruction {
         narration: impl Into<String>,
     ) -> Result<Self, PaySwitchError> {
         if settled_bdt_amount.0 == 0 {
-            return Err(PaySwitchError::Internal("Settlement amount cannot be zero".into()));
+            return Err(PaySwitchError::InvalidAmount);
         }
 
         // Validate destination identifiers
         match &destination {
-            PayoutDestination::BankAccount { routing_number, account_number, .. } => {
-                if routing_number.trim().len() != 9 {
-                    return Err(PaySwitchError::Internal(
+            PayoutDestination::BankAccount {
+                routing_number,
+                account_number,
+                ..
+            } => {
+                let routing = routing_number.trim();
+                if routing.len() != 9 || !routing.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(PaySwitchError::InvalidRailRequest(
                         "Bangladesh Bank routing number must be exactly 9 digits".into(),
                     ));
                 }
                 if account_number.trim().is_empty() {
-                    return Err(PaySwitchError::Internal("Bank account number cannot be empty".into()));
+                    return Err(PaySwitchError::InvalidRailRequest(
+                        "Bank account number cannot be empty".into(),
+                    ));
                 }
             }
             PayoutDestination::MobileWallet { wallet_number, .. } => {
-                let clean_wallet = wallet_number.trim().replace("+88", "");
-                if clean_wallet.len() != 11 || !clean_wallet.starts_with("01") {
-                    return Err(PaySwitchError::Internal(
+                let trimmed = wallet_number.trim();
+                let local = trimmed
+                    .strip_prefix("+88")
+                    .or_else(|| trimmed.strip_prefix("88"))
+                    .unwrap_or(trimmed);
+                if local.len() != 11
+                    || !local.starts_with("01")
+                    || !local.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(PaySwitchError::InvalidRailRequest(
                         "Invalid Bangladesh MSISDN wallet number format".into(),
                     ));
                 }

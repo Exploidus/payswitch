@@ -1,21 +1,17 @@
 // Copyright (C) 2026 Rahad Bhuiya (Exploidus Labs) <rahadbhuiya2021@gmail.com>
 // Licensed under the GNU AGPL-3.0-or-later with Dual Commercial Licensing terms.
 
-use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use payswitch::{create_router, AppState, ComplianceEngine, CompliancePolicy, Ledger};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 #[tokio::test]
 async fn test_api_health_endpoint() {
     let ledger = Arc::new(Ledger::new());
     let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
-    let state = Arc::new(AppState {
-        ledger,
-        wal: None,
-        compliance,
-    });
+    let state = Arc::new(AppState::new(ledger, compliance));
 
     let app = create_router(state);
 
@@ -36,11 +32,7 @@ async fn test_api_health_endpoint() {
 async fn test_api_account_provisioning_and_audit_tip() {
     let ledger = Arc::new(Ledger::new());
     let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
-    let state = Arc::new(AppState {
-        ledger,
-        wal: None,
-        compliance,
-    });
+    let state = Arc::new(AppState::new(ledger, compliance));
 
     let app = create_router(state);
 
@@ -95,11 +87,7 @@ async fn test_api_btc_payout_and_lightning_pay() {
         .unwrap();
 
     let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
-    let app = create_router(Arc::new(AppState {
-        ledger: ledger.clone(),
-        wal: None,
-        compliance,
-    }));
+    let app = create_router(Arc::new(AppState::new(ledger.clone(), compliance)));
 
     // 1. On-chain BTC payout hold
     let btc_payload = serde_json::json!({
@@ -167,11 +155,10 @@ async fn test_api_universal_rail_endpoints() {
         .unwrap();
 
     let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
-    let app = create_router(Arc::new(AppState {
-        ledger: ledger.clone(),
-        wal: None,
-        compliance,
-    }));
+    let app = create_router(Arc::new(
+        AppState::new(ledger.clone(), compliance)
+            .with_webhook_secret(InstantRail::Bkash, "bkash-secret-key"),
+    ));
 
     // 1. ISO 8583 pack & unpack
     let pack_payload = serde_json::json!({
@@ -283,7 +270,6 @@ async fn test_api_universal_rail_endpoints() {
                 .body(Body::from(
                     serde_json::to_vec(&serde_json::json!({
                         "rail": "Bkash",
-                        "secret": secret,
                         "signature_hex": sig,
                         "raw_payload": raw_payload
                     }))

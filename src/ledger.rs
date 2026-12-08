@@ -1,12 +1,14 @@
-use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
+use crate::wal::{WalRecord, WriteAheadLog};
 
 /// High-precision non-floating-point monetary value in atomic units (e.g. cents).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,41 +76,655 @@ pub struct Transfer {
     pub entry_hash: [u8; 32],
 }
 
-/// In-memory, lock-free, zero-loss double-entry financial ledger.
+/// What an idempotency key was first used for, so a reused key with different
+/// parameters can be rejected instead of silently returning an unrelated result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdemEntry {
+    Transfer {
+        transfer_id: Uuid,
+        debit: Uuid,
+        credit: Uuid,
+        amount: Amount,
+        currency: Currency,
+    },
+    Credit {
+        account: Uuid,
+        amount: Amount,
+        currency: Currency,
+    },
+}
+
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+fn compute_entry_hash(
+    prev: &[u8; 32],
+    id: Uuid,
+    debit: Uuid,
+    credit: Uuid,
+    amount: Amount,
+    currency: Currency,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(prev);
+    hasher.update(id.as_bytes());
+    hasher.update(debit.as_bytes());
+    hasher.update(credit.as_bytes());
+    hasher.update(amount.0.to_be_bytes());
+    hasher.update([currency as u8]);
+    hasher.finalize().into()
+}
+
+fn journal(wal: Option<&WriteAheadLog>, record: &WalRecord) -> Result<(), PaySwitchError> {
+    match wal {
+        Some(w) => w.append(record),
+        None => Ok(()),
+    }
+}
+
+fn check_key(key: &str) -> Result<(), PaySwitchError> {
+    if key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_LEN {
+        return Err(PaySwitchError::InvalidIdempotencyKey);
+    }
+    Ok(())
+}
+
+/// All mutable ledger state lives behind ONE lock, so there is exactly one lock order
+/// (none) and no possibility of lock-order deadlocks. Every mutation is
+/// validate -> journal (write-ahead) -> apply, so a failed journal write leaves memory untouched
+/// and the WAL order always equals the execution order.
+#[derive(Default)]
+struct State {
+    accounts: HashMap<Uuid, Account>,
+    transfers: HashMap<Uuid, Transfer>,
+    idempotency: HashMap<String, IdemEntry>,
+    latest_hash: [u8; 32],
+    /// Total value ever credited from outside the ledger. Internal transfers conserve value,
+    /// so the sum of all balances must always equal this number.
+    total_inbound: u128,
+}
+
+impl State {
+    fn active_account(&self, id: Uuid, currency: Currency) -> Result<&Account, PaySwitchError> {
+        let account = self
+            .accounts
+            .get(&id)
+            .ok_or(PaySwitchError::AccountNotFound(id))?;
+        if !account.is_active {
+            return Err(PaySwitchError::AccountSuspended(id));
+        }
+        if account.currency != currency {
+            return Err(PaySwitchError::CurrencyMismatch(
+                account.currency.to_string(),
+                currency.to_string(),
+            ));
+        }
+        Ok(account)
+    }
+
+    /// Pure validation shared by live execution, holds and WAL replay.
+    fn validate_transfer(
+        &self,
+        debit: Uuid,
+        credit: Uuid,
+        amount: Amount,
+        currency: Currency,
+    ) -> Result<(), PaySwitchError> {
+        if debit == credit {
+            return Err(PaySwitchError::IdenticalAccounts(debit));
+        }
+        if amount.0 == 0 {
+            return Err(PaySwitchError::InvalidAmount);
+        }
+        let debit_account = self.active_account(debit, currency)?;
+        let available = debit_account.available_balance().0;
+        if available < amount.0 {
+            return Err(PaySwitchError::InsufficientFunds(
+                debit, amount.0, available,
+            ));
+        }
+        let credit_account = self.active_account(credit, currency)?;
+        credit_account
+            .settled_balance
+            .0
+            .checked_add(amount.0)
+            .ok_or(PaySwitchError::Overflow)?;
+        Ok(())
+    }
+
+    /// Infallible by construction: callers have already run `validate_transfer`.
+    fn apply_committed(&mut self, t: &Transfer) {
+        if let Some(d) = self.accounts.get_mut(&t.debit_account_id) {
+            d.settled_balance.0 -= t.amount.0;
+        }
+        if let Some(c) = self.accounts.get_mut(&t.credit_account_id) {
+            c.settled_balance.0 += t.amount.0;
+        }
+        self.latest_hash = t.entry_hash;
+        self.transfers.insert(t.id, t.clone());
+    }
+
+    fn apply_hold(&mut self, t: &Transfer) {
+        if let Some(d) = self.accounts.get_mut(&t.debit_account_id) {
+            d.pending_hold.0 += t.amount.0;
+        }
+        self.transfers.insert(t.id, t.clone());
+    }
+
+    fn do_create_account(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        id: Uuid,
+        account_type: AccountType,
+        currency: Currency,
+    ) -> Result<(), PaySwitchError> {
+        if self.accounts.contains_key(&id) {
+            return Err(PaySwitchError::DuplicateAccount(id));
+        }
+        journal(
+            wal,
+            &WalRecord::CreateAccount {
+                id,
+                account_type,
+                currency,
+            },
+        )?;
+        self.accounts
+            .insert(id, Account::new(id, account_type, currency));
+        Ok(())
+    }
+
+    fn do_set_active(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        id: Uuid,
+        active: bool,
+    ) -> Result<(), PaySwitchError> {
+        if !self.accounts.contains_key(&id) {
+            return Err(PaySwitchError::AccountNotFound(id));
+        }
+        journal(wal, &WalRecord::SetAccountActive { id, active })?;
+        if let Some(a) = self.accounts.get_mut(&id) {
+            a.is_active = active;
+        }
+        Ok(())
+    }
+
+    fn do_credit(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        account_id: Uuid,
+        amount: Amount,
+        currency: Currency,
+        key: Option<&str>,
+    ) -> Result<(), PaySwitchError> {
+        if amount.0 == 0 {
+            return Err(PaySwitchError::InvalidAmount);
+        }
+        let account = self.active_account(account_id, currency)?;
+        let new_balance = account
+            .settled_balance
+            .0
+            .checked_add(amount.0)
+            .ok_or(PaySwitchError::Overflow)?;
+        let new_total = self
+            .total_inbound
+            .checked_add(amount.0)
+            .ok_or(PaySwitchError::Overflow)?;
+
+        let record = match key {
+            Some(k) => WalRecord::CreditInboundWithKey {
+                key: k.to_string(),
+                account_id,
+                amount,
+                currency,
+            },
+            None => WalRecord::CreditInbound {
+                account_id,
+                amount,
+                currency,
+            },
+        };
+        journal(wal, &record)?;
+
+        if let Some(a) = self.accounts.get_mut(&account_id) {
+            a.settled_balance.0 = new_balance;
+        }
+        self.total_inbound = new_total;
+        if let Some(k) = key {
+            self.idempotency.insert(
+                k.to_string(),
+                IdemEntry::Credit {
+                    account: account_id,
+                    amount,
+                    currency,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn do_transfer(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        debit: Uuid,
+        credit: Uuid,
+        amount: Amount,
+        currency: Currency,
+        key: Option<&str>,
+    ) -> Result<Transfer, PaySwitchError> {
+        self.validate_transfer(debit, credit, amount, currency)?;
+
+        let id = Uuid::new_v4();
+        let prev = self.latest_hash;
+        let transfer = Transfer {
+            id,
+            debit_account_id: debit,
+            credit_account_id: credit,
+            amount,
+            currency,
+            status: TransferStatus::Committed,
+            timestamp: Utc::now(),
+            previous_entry_hash: prev,
+            entry_hash: compute_entry_hash(&prev, id, debit, credit, amount, currency),
+        };
+
+        let record = match key {
+            Some(k) => WalRecord::TransferWithKey {
+                key: k.to_string(),
+                transfer: transfer.clone(),
+            },
+            None => WalRecord::Transfer(transfer.clone()),
+        };
+        journal(wal, &record)?;
+
+        self.apply_committed(&transfer);
+        if let Some(k) = key {
+            self.idempotency.insert(
+                k.to_string(),
+                IdemEntry::Transfer {
+                    transfer_id: id,
+                    debit,
+                    credit,
+                    amount,
+                    currency,
+                },
+            );
+        }
+        Ok(transfer)
+    }
+
+    fn do_batch(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        debit: Uuid,
+        legs: &[(Uuid, Amount)],
+        currency: Currency,
+    ) -> Result<Vec<Transfer>, PaySwitchError> {
+        if legs.is_empty() {
+            return Err(PaySwitchError::InvalidAmount);
+        }
+
+        let mut total: u128 = 0;
+        let mut additions: HashMap<Uuid, u128> = HashMap::new();
+        for (credit, amount) in legs {
+            if *credit == debit {
+                return Err(PaySwitchError::IdenticalAccounts(debit));
+            }
+            if amount.0 == 0 {
+                return Err(PaySwitchError::InvalidAmount);
+            }
+            total = total
+                .checked_add(amount.0)
+                .ok_or(PaySwitchError::Overflow)?;
+            self.active_account(*credit, currency)?;
+            let entry = additions.entry(*credit).or_insert(0u128);
+            *entry = entry
+                .checked_add(amount.0)
+                .ok_or(PaySwitchError::Overflow)?;
+        }
+
+        let debit_account = self.active_account(debit, currency)?;
+        let available = debit_account.available_balance().0;
+        if available < total {
+            return Err(PaySwitchError::InsufficientFunds(debit, total, available));
+        }
+        for (credit, added) in &additions {
+            let balance = self.active_account(*credit, currency)?.settled_balance.0;
+            balance
+                .checked_add(*added)
+                .ok_or(PaySwitchError::Overflow)?;
+        }
+
+        let mut prev = self.latest_hash;
+        let mut transfers = Vec::with_capacity(legs.len());
+        for (credit, amount) in legs {
+            let id = Uuid::new_v4();
+            let entry_hash = compute_entry_hash(&prev, id, debit, *credit, *amount, currency);
+            transfers.push(Transfer {
+                id,
+                debit_account_id: debit,
+                credit_account_id: *credit,
+                amount: *amount,
+                currency,
+                status: TransferStatus::Committed,
+                timestamp: Utc::now(),
+                previous_entry_hash: prev,
+                entry_hash,
+            });
+            prev = entry_hash;
+        }
+
+        journal(wal, &WalRecord::Batch(transfers.clone()))?;
+        for t in &transfers {
+            self.apply_committed(t);
+        }
+        Ok(transfers)
+    }
+
+    fn do_hold(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        debit: Uuid,
+        credit: Uuid,
+        amount: Amount,
+        currency: Currency,
+    ) -> Result<Transfer, PaySwitchError> {
+        self.validate_transfer(debit, credit, amount, currency)?;
+        let transfer = Transfer {
+            id: Uuid::new_v4(),
+            debit_account_id: debit,
+            credit_account_id: credit,
+            amount,
+            currency,
+            status: TransferStatus::Pending,
+            timestamp: Utc::now(),
+            previous_entry_hash: [0u8; 32],
+            entry_hash: [0u8; 32],
+        };
+        journal(wal, &WalRecord::Hold(transfer.clone()))?;
+        self.apply_hold(&transfer);
+        Ok(transfer)
+    }
+
+    fn do_commit(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        transfer_id: Uuid,
+    ) -> Result<Transfer, PaySwitchError> {
+        let tr = self
+            .transfers
+            .get(&transfer_id)
+            .cloned()
+            .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
+        if tr.status != TransferStatus::Pending {
+            return Err(PaySwitchError::InvalidTransferState(transfer_id));
+        }
+
+        // Validate BOTH legs before mutating either, so a failure can never destroy value.
+        let debit = self.active_account(tr.debit_account_id, tr.currency)?;
+        if debit.settled_balance.0 < tr.amount.0 {
+            return Err(PaySwitchError::InsufficientFunds(
+                tr.debit_account_id,
+                tr.amount.0,
+                debit.settled_balance.0,
+            ));
+        }
+        let credit = self.active_account(tr.credit_account_id, tr.currency)?;
+        credit
+            .settled_balance
+            .0
+            .checked_add(tr.amount.0)
+            .ok_or(PaySwitchError::Overflow)?;
+
+        let prev = self.latest_hash;
+        let entry_hash = compute_entry_hash(
+            &prev,
+            tr.id,
+            tr.debit_account_id,
+            tr.credit_account_id,
+            tr.amount,
+            tr.currency,
+        );
+
+        journal(wal, &WalRecord::CommitHold { transfer_id })?;
+
+        if let Some(d) = self.accounts.get_mut(&tr.debit_account_id) {
+            d.pending_hold.0 = d.pending_hold.0.saturating_sub(tr.amount.0);
+            d.settled_balance.0 -= tr.amount.0;
+        }
+        if let Some(c) = self.accounts.get_mut(&tr.credit_account_id) {
+            c.settled_balance.0 += tr.amount.0;
+        }
+        self.latest_hash = entry_hash;
+
+        let committed = {
+            let stored = self
+                .transfers
+                .get_mut(&transfer_id)
+                .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
+            stored.status = TransferStatus::Committed;
+            stored.previous_entry_hash = prev;
+            stored.entry_hash = entry_hash;
+            stored.clone()
+        };
+        Ok(committed)
+    }
+
+    fn do_void(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        transfer_id: Uuid,
+    ) -> Result<Transfer, PaySwitchError> {
+        let tr = self
+            .transfers
+            .get(&transfer_id)
+            .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
+        if tr.status != TransferStatus::Pending {
+            return Err(PaySwitchError::InvalidTransferState(transfer_id));
+        }
+        let (debit_id, amount) = (tr.debit_account_id, tr.amount);
+
+        journal(wal, &WalRecord::VoidHold { transfer_id })?;
+
+        if let Some(d) = self.accounts.get_mut(&debit_id) {
+            d.pending_hold.0 = d.pending_hold.0.saturating_sub(amount.0);
+        }
+        let voided = {
+            let stored = self
+                .transfers
+                .get_mut(&transfer_id)
+                .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
+            stored.status = TransferStatus::Voided;
+            stored.clone()
+        };
+        Ok(voided)
+    }
+
+    /// Re-applies a transfer exactly as it was originally executed (WAL replay).
+    /// Keeps the recorded id/timestamp/hashes and verifies the hash chain.
+    fn restore_transfer(&mut self, t: Transfer, key: Option<String>) -> Result<(), PaySwitchError> {
+        if t.status != TransferStatus::Committed {
+            return Err(PaySwitchError::InvalidTransferState(t.id));
+        }
+        if self.transfers.contains_key(&t.id) {
+            return Err(PaySwitchError::DuplicateTransfer(t.id));
+        }
+        if t.previous_entry_hash != self.latest_hash {
+            return Err(PaySwitchError::Internal(format!(
+                "WAL replay: audit hash chain discontinuity at transfer {}",
+                t.id
+            )));
+        }
+        let expected = compute_entry_hash(
+            &t.previous_entry_hash,
+            t.id,
+            t.debit_account_id,
+            t.credit_account_id,
+            t.amount,
+            t.currency,
+        );
+        if expected != t.entry_hash {
+            return Err(PaySwitchError::Internal(format!(
+                "WAL replay: entry hash mismatch at transfer {}",
+                t.id
+            )));
+        }
+        self.validate_transfer(
+            t.debit_account_id,
+            t.credit_account_id,
+            t.amount,
+            t.currency,
+        )?;
+        self.apply_committed(&t);
+        if let Some(k) = key {
+            self.idempotency.insert(
+                k,
+                IdemEntry::Transfer {
+                    transfer_id: t.id,
+                    debit: t.debit_account_id,
+                    credit: t.credit_account_id,
+                    amount: t.amount,
+                    currency: t.currency,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn restore_hold(&mut self, t: Transfer) -> Result<(), PaySwitchError> {
+        if t.status != TransferStatus::Pending {
+            return Err(PaySwitchError::InvalidTransferState(t.id));
+        }
+        if self.transfers.contains_key(&t.id) {
+            return Err(PaySwitchError::DuplicateTransfer(t.id));
+        }
+        self.validate_transfer(
+            t.debit_account_id,
+            t.credit_account_id,
+            t.amount,
+            t.currency,
+        )?;
+        self.apply_hold(&t);
+        Ok(())
+    }
+}
+
+/// In-memory double-entry financial ledger with write-ahead journaling.
+///
+/// Value only enters through `credit_inbound_settlement*` and is otherwise conserved by
+/// transfers. All state sits behind a single lock; operations are linearizable.
 pub struct Ledger {
-    accounts: RwLock<HashMap<Uuid, Account>>,
-    transfers: RwLock<HashMap<Uuid, Transfer>>,
-    idempotency_index: RwLock<HashMap<String, Uuid>>,
-    latest_hash: RwLock<[u8; 32]>,
+    state: RwLock<State>,
+    wal: RwLock<Option<Arc<WriteAheadLog>>>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Ledger {
     pub fn new() -> Self {
         Self {
-            accounts: RwLock::new(HashMap::new()),
-            transfers: RwLock::new(HashMap::new()),
-            idempotency_index: RwLock::new(HashMap::new()),
-            latest_hash: RwLock::new([0u8; 32]),
+            state: RwLock::new(State::default()),
+            wal: RwLock::new(None),
         }
     }
 
-    /// Registers a new financial account into the ledger state.
-    pub fn create_account(&self, account_type: AccountType, currency: Currency) -> Uuid {
-        let id = Uuid::new_v4();
-        self.create_account_with_id(id, account_type, currency);
-        id
+    /// Attaches a write-ahead log. From now on every mutation is journaled *before* it is
+    /// applied, and fails (leaving state untouched) if the journal write fails.
+    /// Attach it only AFTER replaying existing records with `apply_wal_record`.
+    pub fn attach_wal(&self, wal: Arc<WriteAheadLog>) {
+        *self.wal.write() = Some(wal);
     }
 
-    /// Registers a new financial account with a deterministic or restored ID.
-    pub fn create_account_with_id(&self, id: Uuid, account_type: AccountType, currency: Currency) {
-        let account = Account::new(id, account_type, currency);
-        self.accounts.write().insert(id, account);
+    fn current_wal(&self) -> Option<Arc<WriteAheadLog>> {
+        self.wal.read().clone()
+    }
+
+    /// Re-applies one recovered WAL record without journaling it again.
+    pub fn apply_wal_record(&self, record: WalRecord) -> Result<(), PaySwitchError> {
+        let mut st = self.state.write();
+        match record {
+            WalRecord::CreateAccount {
+                id,
+                account_type,
+                currency,
+            } => st.do_create_account(None, id, account_type, currency),
+            WalRecord::CreditInbound {
+                account_id,
+                amount,
+                currency,
+            } => st.do_credit(None, account_id, amount, currency, None),
+            WalRecord::CreditInboundWithKey {
+                key,
+                account_id,
+                amount,
+                currency,
+            } => st.do_credit(None, account_id, amount, currency, Some(key.as_str())),
+            WalRecord::Transfer(t) => st.restore_transfer(t, None),
+            WalRecord::TransferWithKey { key, transfer } => {
+                st.restore_transfer(transfer, Some(key))
+            }
+            WalRecord::Batch(transfers) => {
+                for t in transfers {
+                    st.restore_transfer(t, None)?;
+                }
+                Ok(())
+            }
+            WalRecord::Hold(t) => st.restore_hold(t),
+            WalRecord::CommitHold { transfer_id } => st.do_commit(None, transfer_id).map(|_| ()),
+            WalRecord::VoidHold { transfer_id } => st.do_void(None, transfer_id).map(|_| ()),
+            WalRecord::SetAccountActive { id, active } => st.do_set_active(None, id, active),
+        }
+    }
+
+    /// Registers a new financial account; fails if the journal write fails.
+    pub fn try_create_account(
+        &self,
+        account_type: AccountType,
+        currency: Currency,
+    ) -> Result<Uuid, PaySwitchError> {
+        let id = Uuid::new_v4();
+        self.create_account_with_id(id, account_type, currency)?;
+        Ok(id)
+    }
+
+    /// Convenience for journal-less (test / embedded) ledgers.
+    ///
+    /// # Panics
+    /// Panics if an attached journal fails; services should use [`Ledger::try_create_account`].
+    pub fn create_account(&self, account_type: AccountType, currency: Currency) -> Uuid {
+        self.try_create_account(account_type, currency)
+            .expect("account creation failed (journal error)")
+    }
+
+    /// Registers an account with a caller-supplied ID. Fails if the ID already exists
+    /// (it never silently resets an existing account).
+    pub fn create_account_with_id(
+        &self,
+        id: Uuid,
+        account_type: AccountType,
+        currency: Currency,
+    ) -> Result<(), PaySwitchError> {
+        let wal = self.current_wal();
+        self.state
+            .write()
+            .do_create_account(wal.as_deref(), id, account_type, currency)
+    }
+
+    /// Freezes (`false`) or re-activates (`true`) an account.
+    pub fn set_account_active(&self, id: Uuid, active: bool) -> Result<(), PaySwitchError> {
+        let wal = self.current_wal();
+        self.state.write().do_set_active(wal.as_deref(), id, active)
     }
 
     /// Fetches an immutable snapshot of an account.
     pub fn get_account(&self, id: Uuid) -> Result<Account, PaySwitchError> {
-        self.accounts
+        self.state
             .read()
+            .accounts
             .get(&id)
             .cloned()
             .ok_or(PaySwitchError::AccountNotFound(id))
@@ -121,20 +737,44 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<(), PaySwitchError> {
-        let mut accounts = self.accounts.write();
-        let account = accounts
-            .get_mut(&account_id)
-            .ok_or(PaySwitchError::AccountNotFound(account_id))?;
+        let wal = self.current_wal();
+        self.state
+            .write()
+            .do_credit(wal.as_deref(), account_id, amount, currency, None)
+    }
 
-        if account.currency != currency {
-            return Err(PaySwitchError::CurrencyMismatch(
-                account.currency.to_string(),
-                currency.to_string(),
-            ));
+    /// Idempotent deposit. Returns `Ok(true)` when applied, `Ok(false)` when the same key
+    /// was already applied with identical parameters (a safe client retry).
+    pub fn credit_inbound_settlement_idempotent(
+        &self,
+        idempotency_key: &str,
+        account_id: Uuid,
+        amount: Amount,
+        currency: Currency,
+    ) -> Result<bool, PaySwitchError> {
+        check_key(idempotency_key)?;
+        let wal = self.current_wal();
+        let mut st = self.state.write();
+        if let Some(existing) = st.idempotency.get(idempotency_key) {
+            return match existing {
+                IdemEntry::Credit {
+                    account,
+                    amount: a,
+                    currency: c,
+                } if *account == account_id && *a == amount && *c == currency => Ok(false),
+                _ => Err(PaySwitchError::IdempotencyKeyReuse(
+                    idempotency_key.to_string(),
+                )),
+            };
         }
-
-        account.settled_balance.0 += amount.0;
-        Ok(())
+        st.do_credit(
+            wal.as_deref(),
+            account_id,
+            amount,
+            currency,
+            Some(idempotency_key),
+        )?;
+        Ok(true)
     }
 
     /// Executes an atomic double-entry transfer maintaining strict mathematical balance.
@@ -145,86 +785,19 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
-        if debit_account_id == credit_account_id {
-            return Err(PaySwitchError::IdenticalAccounts(debit_account_id));
-        }
-
-        let mut accounts = self.accounts.write();
-
-        // 1. Validate Debit Account
-        let debit_account = accounts
-            .get(&debit_account_id)
-            .ok_or(PaySwitchError::AccountNotFound(debit_account_id))?;
-
-        if !debit_account.is_active {
-            return Err(PaySwitchError::AccountSuspended(debit_account_id));
-        }
-        if debit_account.currency != currency {
-            return Err(PaySwitchError::CurrencyMismatch(
-                debit_account.currency.to_string(),
-                currency.to_string(),
-            ));
-        }
-        if debit_account.available_balance().0 < amount.0 {
-            return Err(PaySwitchError::InsufficientFunds(
-                debit_account_id,
-                amount.0,
-                debit_account.available_balance().0,
-            ));
-        }
-
-        // 2. Validate Credit Account
-        let credit_account = accounts
-            .get(&credit_account_id)
-            .ok_or(PaySwitchError::AccountNotFound(credit_account_id))?;
-
-        if !credit_account.is_active {
-            return Err(PaySwitchError::AccountSuspended(credit_account_id));
-        }
-        if credit_account.currency != currency {
-            return Err(PaySwitchError::CurrencyMismatch(
-                credit_account.currency.to_string(),
-                currency.to_string(),
-            ));
-        }
-
-        // 3. Atomically apply debit and credit legs
-        accounts.get_mut(&debit_account_id).unwrap().settled_balance.0 -= amount.0;
-        accounts.get_mut(&credit_account_id).unwrap().settled_balance.0 += amount.0;
-
-        // 3. Compute Cryptographic Merkle Hash Leg
-        let transfer_id = Uuid::new_v4();
-        let timestamp = Utc::now();
-        let mut latest_hash_lock = self.latest_hash.write();
-        let prev_hash = *latest_hash_lock;
-
-        let mut hasher = Sha256::new();
-        hasher.update(&prev_hash);
-        hasher.update(transfer_id.as_bytes());
-        hasher.update(debit_account_id.as_bytes());
-        hasher.update(credit_account_id.as_bytes());
-        hasher.update(&amount.0.to_be_bytes());
-        hasher.update(&(currency as u8).to_be_bytes());
-        let entry_hash: [u8; 32] = hasher.finalize().into();
-        *latest_hash_lock = entry_hash;
-
-        let transfer = Transfer {
-            id: transfer_id,
+        let wal = self.current_wal();
+        self.state.write().do_transfer(
+            wal.as_deref(),
             debit_account_id,
             credit_account_id,
             amount,
             currency,
-            status: TransferStatus::Committed,
-            timestamp,
-            previous_entry_hash: prev_hash,
-            entry_hash,
-        };
-
-        self.transfers.write().insert(transfer_id, transfer.clone());
-
-        Ok(transfer)
+            None,
+        )
     }
 
+    /// Transfer that is safe to retry: the check-and-execute is atomic, a key can only ever
+    /// produce one transfer, and reusing a key with different parameters is rejected.
     pub fn execute_transfer_idempotent(
         &self,
         idempotency_key: &str,
@@ -233,16 +806,53 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
-        if let Some(existing_id) = self.idempotency_index.read().get(idempotency_key).copied() {
-            if let Some(existing) = self.transfers.read().get(&existing_id).cloned() {
-                return Ok(existing);
-            }
+        check_key(idempotency_key)?;
+        let wal = self.current_wal();
+        let mut st = self.state.write();
+        if let Some(existing) = st.idempotency.get(idempotency_key) {
+            return match existing {
+                IdemEntry::Transfer {
+                    transfer_id,
+                    debit,
+                    credit,
+                    amount: a,
+                    currency: c,
+                } if *debit == debit_account_id
+                    && *credit == credit_account_id
+                    && *a == amount
+                    && *c == currency =>
+                {
+                    st.transfers.get(transfer_id).cloned().ok_or_else(|| {
+                        PaySwitchError::Internal("idempotent transfer record missing".into())
+                    })
+                }
+                _ => Err(PaySwitchError::IdempotencyKeyReuse(
+                    idempotency_key.to_string(),
+                )),
+            };
         }
-        let transfer = self.execute_transfer(debit_account_id, credit_account_id, amount, currency)?;
-        self.idempotency_index
+        st.do_transfer(
+            wal.as_deref(),
+            debit_account_id,
+            credit_account_id,
+            amount,
+            currency,
+            Some(idempotency_key),
+        )
+    }
+
+    /// Atomically moves value from one debit account to several credit accounts
+    /// (e.g. platform fee + merchant payout). Either every leg applies or none does.
+    pub fn execute_batch(
+        &self,
+        debit_account_id: Uuid,
+        legs: &[(Uuid, Amount)],
+        currency: Currency,
+    ) -> Result<Vec<Transfer>, PaySwitchError> {
+        let wal = self.current_wal();
+        self.state
             .write()
-            .insert(idempotency_key.to_string(), transfer.id);
-        Ok(transfer)
+            .do_batch(wal.as_deref(), debit_account_id, legs, currency)
     }
 
     pub fn reserve_hold(
@@ -252,143 +862,114 @@ impl Ledger {
         amount: Amount,
         currency: Currency,
     ) -> Result<Transfer, PaySwitchError> {
-        if debit_account_id == credit_account_id {
-            return Err(PaySwitchError::IdenticalAccounts(debit_account_id));
-        }
-
-        let mut accounts = self.accounts.write();
-        {
-            let credit = accounts
-                .get(&credit_account_id)
-                .ok_or(PaySwitchError::AccountNotFound(credit_account_id))?;
-            if !credit.is_active {
-                return Err(PaySwitchError::AccountSuspended(credit_account_id));
-            }
-            if credit.currency != currency {
-                return Err(PaySwitchError::CurrencyMismatch(
-                    credit.currency.to_string(),
-                    currency.to_string(),
-                ));
-            }
-        }
-
-        let debit = accounts
-            .get_mut(&debit_account_id)
-            .ok_or(PaySwitchError::AccountNotFound(debit_account_id))?;
-        if !debit.is_active {
-            return Err(PaySwitchError::AccountSuspended(debit_account_id));
-        }
-        if debit.currency != currency {
-            return Err(PaySwitchError::CurrencyMismatch(
-                debit.currency.to_string(),
-                currency.to_string(),
-            ));
-        }
-        let avail = debit.available_balance().0;
-        if avail < amount.0 {
-            return Err(PaySwitchError::InsufficientFunds(
-                debit_account_id,
-                amount.0,
-                avail,
-            ));
-        }
-        debit.pending_hold.0 += amount.0;
-
-        let transfer = Transfer {
-            id: Uuid::new_v4(),
+        let wal = self.current_wal();
+        self.state.write().do_hold(
+            wal.as_deref(),
             debit_account_id,
             credit_account_id,
             amount,
             currency,
-            status: TransferStatus::Pending,
-            timestamp: Utc::now(),
-            previous_entry_hash: [0u8; 32],
-            entry_hash: [0u8; 32],
-        };
-        self.transfers.write().insert(transfer.id, transfer.clone());
-        Ok(transfer)
+        )
     }
 
     pub fn commit_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
-        let mut transfers = self.transfers.write();
-        let tr = transfers
-            .get_mut(&transfer_id)
-            .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
-        if tr.status != TransferStatus::Pending {
-            return Err(PaySwitchError::InvalidTransferState(transfer_id));
-        }
-
-        let mut accounts = self.accounts.write();
-        {
-            let debit = accounts
-                .get_mut(&tr.debit_account_id)
-                .ok_or(PaySwitchError::AccountNotFound(tr.debit_account_id))?;
-            debit.pending_hold.0 = debit.pending_hold.0.saturating_sub(tr.amount.0);
-            debit.settled_balance.0 -= tr.amount.0;
-        }
-        {
-            let credit = accounts
-                .get_mut(&tr.credit_account_id)
-                .ok_or(PaySwitchError::AccountNotFound(tr.credit_account_id))?;
-            credit.settled_balance.0 += tr.amount.0;
-        }
-
-        let mut latest_hash_lock = self.latest_hash.write();
-        let prev_hash = *latest_hash_lock;
-        let mut hasher = Sha256::new();
-        hasher.update(&prev_hash);
-        hasher.update(tr.id.as_bytes());
-        hasher.update(tr.debit_account_id.as_bytes());
-        hasher.update(tr.credit_account_id.as_bytes());
-        hasher.update(&tr.amount.0.to_be_bytes());
-        hasher.update(&(tr.currency as u8).to_be_bytes());
-        let entry_hash: [u8; 32] = hasher.finalize().into();
-        *latest_hash_lock = entry_hash;
-
-        tr.status = TransferStatus::Committed;
-        tr.previous_entry_hash = prev_hash;
-        tr.entry_hash = entry_hash;
-        Ok(tr.clone())
+        let wal = self.current_wal();
+        self.state.write().do_commit(wal.as_deref(), transfer_id)
     }
 
     pub fn void_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
-        let mut transfers = self.transfers.write();
-        let tr = transfers
-            .get_mut(&transfer_id)
-            .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
-        if tr.status != TransferStatus::Pending {
-            return Err(PaySwitchError::InvalidTransferState(transfer_id));
-        }
-        let mut accounts = self.accounts.write();
-        if let Some(debit) = accounts.get_mut(&tr.debit_account_id) {
-            debit.pending_hold.0 = debit.pending_hold.0.saturating_sub(tr.amount.0);
-        }
-        tr.status = TransferStatus::Voided;
-        Ok(tr.clone())
+        let wal = self.current_wal();
+        self.state.write().do_void(wal.as_deref(), transfer_id)
     }
 
-    /// Verifies the mathematical double-entry balance across all accounts in the ledger.
+    /// Verifies the conservation invariant: the sum of all settled balances equals the total
+    /// value ever credited from outside, and no account holds more than it owns.
     pub fn verify_ledger_invariants(&self) -> bool {
-        let accounts = self.accounts.read();
-        let mut total_assets = 0u128;
-        let mut total_liabilities_and_equity = 0u128;
-
-        for acc in accounts.values() {
-            match acc.account_type {
-                AccountType::Asset | AccountType::SettlementEscrow => {
-                    total_assets += acc.settled_balance.0;
-                }
-                AccountType::Liability | AccountType::Equity => {
-                    total_liabilities_and_equity += acc.settled_balance.0;
-                }
+        let st = self.state.read();
+        let mut sum: u128 = 0;
+        for account in st.accounts.values() {
+            if account.pending_hold.0 > account.settled_balance.0 {
+                return false;
+            }
+            match sum.checked_add(account.settled_balance.0) {
+                Some(s) => sum = s,
+                None => return false,
             }
         }
-
-        total_assets == total_liabilities_and_equity
+        sum == st.total_inbound
     }
 
-    /// Returns the latest cryptographic Merkle chain tip hash.
+    /// Returns the latest cryptographic hash-chain tip.
     pub fn audit_chain_tip(&self) -> [u8; 32] {
-        *self.latest_hash.read()
+        self.state.read().latest_hash
+    }
+
+    pub fn account_count(&self) -> usize {
+        self.state.read().accounts.len()
+    }
+
+    pub fn transfer_count(&self) -> usize {
+        self.state.read().transfers.len()
+    }
+
+    pub fn get_transfer(&self, transfer_id: Uuid) -> Option<Transfer> {
+        self.state.read().transfers.get(&transfer_id).cloned()
+    }
+
+    pub fn export_accounts(&self) -> Vec<Account> {
+        self.state.read().accounts.values().cloned().collect()
+    }
+
+    pub fn restore_snapshot(&self, accounts: Vec<Account>, merkle_tip: [u8; 32]) {
+        let mut state = self.state.write();
+        state.accounts.clear();
+        let mut total_inbound: u128 = 0;
+        for acc in accounts {
+            total_inbound = total_inbound.saturating_add(acc.settled_balance.0);
+            state.accounts.insert(acc.id, acc);
+        }
+        state.total_inbound = total_inbound;
+        state.latest_hash = merkle_tip;
+    }
+
+    /// Replays a committed transfer preserving its original transfer ID and Merkle hash.
+    pub fn apply_replicated_transfer(&self, tr: Transfer) -> Result<(), PaySwitchError> {
+        let mut state = self.state.write();
+        if state.transfers.contains_key(&tr.id) {
+            return Ok(());
+        }
+        {
+            let debit = state
+                .accounts
+                .get(&tr.debit_account_id)
+                .ok_or(PaySwitchError::AccountNotFound(tr.debit_account_id))?;
+            if debit.available_balance().0 < tr.amount.0 {
+                return Err(PaySwitchError::InsufficientFunds(
+                    tr.debit_account_id,
+                    debit.available_balance().0,
+                    tr.amount.0,
+                ));
+            }
+            if !state.accounts.contains_key(&tr.credit_account_id) {
+                return Err(PaySwitchError::AccountNotFound(tr.credit_account_id));
+            }
+        }
+        if let Some(debit) = state.accounts.get_mut(&tr.debit_account_id) {
+            debit.settled_balance.0 = debit
+                .settled_balance
+                .0
+                .checked_sub(tr.amount.0)
+                .ok_or_else(|| PaySwitchError::Internal("debit underflow".into()))?;
+        }
+        if let Some(credit) = state.accounts.get_mut(&tr.credit_account_id) {
+            credit.settled_balance.0 = credit
+                .settled_balance
+                .0
+                .checked_add(tr.amount.0)
+                .ok_or_else(|| PaySwitchError::Internal("credit overflow".into()))?;
+        }
+        state.latest_hash = tr.entry_hash;
+        state.transfers.insert(tr.id, tr);
+        Ok(())
     }
 }

@@ -11,6 +11,8 @@ services:
       - "8080:8080"
     environment:
       - PORT=8080
+      - PAYSWITCH_BIND=0.0.0.0
+      - PAYSWITCH_API_KEY=${PAYSWITCH_API_KEY:?set PAYSWITCH_API_KEY to a secret of at least 16 characters}
       - PAYSWITCH_WAL_PATH=/home/payswitch/data/payswitch.wal
       - RUST_LOG=info
     volumes:

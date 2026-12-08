@@ -1,5 +1,5 @@
-use std::fmt;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Currency {
@@ -25,6 +25,20 @@ impl Currency {
     /// Multiplier to convert whole units into atomic integer units.
     pub fn atomic_multiplier(&self) -> u128 {
         10u128.pow(self.precision())
+    }
+
+    /// Formats an atomic integer amount as a decimal major-unit string
+    /// (e.g. `25000` USD cents -> `"250.00"`), as required by ISO 20022.
+    pub fn format_atomic(&self, atomic: u128) -> String {
+        let mult = self.atomic_multiplier();
+        let whole = atomic / mult;
+        let frac = atomic % mult;
+        format!(
+            "{}.{:0width$}",
+            whole,
+            frac,
+            width = self.precision() as usize
+        )
     }
 }
 

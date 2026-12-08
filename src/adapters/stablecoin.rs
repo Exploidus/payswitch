@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
-use crate::adapters::bitcoin::RailAdapter;
+use crate::adapters::bitcoin::{base58_decode, RailAdapter};
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
 
@@ -22,26 +21,38 @@ pub struct StablecoinTransferProof {
     pub confirmations: u32,
 }
 
+/// Validates the shape of an EVM address and rejects the zero (burn) address.
+///
+/// The EIP-55 mixed-case checksum is NOT verified (that needs Keccak-256); callers that move
+/// real funds should only accept addresses that came from a checksummed source.
 pub fn validate_evm_address(addr: &str) -> Result<(), PaySwitchError> {
-    if addr.len() == 42
-        && addr.starts_with("0x")
-        && addr[2..].bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        Ok(())
-    } else {
-        Err(PaySwitchError::InvalidAddress(format!("invalid EVM address: {}", addr)))
+    let bad = || PaySwitchError::InvalidAddress(format!("invalid EVM address: {}", addr));
+    if addr.len() != 42 || !addr.starts_with("0x") {
+        return Err(bad());
     }
+    let hex_part = &addr[2..];
+    if !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
+    if hex_part.bytes().all(|b| b == b'0') {
+        return Err(PaySwitchError::InvalidAddress(
+            "zero address is not a valid payout destination".into(),
+        ));
+    }
+    Ok(())
 }
 
+/// A Solana address is a Base58-encoded 32-byte public key.
 pub fn validate_solana_address(addr: &str) -> Result<(), PaySwitchError> {
-    if (32..=44).contains(&addr.len())
-        && addr
-            .chars()
-            .all(|c| "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".contains(c))
-    {
+    let ok = (32..=44).contains(&addr.len())
+        && base58_decode(addr).map_or(false, |bytes| bytes.len() == 32);
+    if ok {
         Ok(())
     } else {
-        Err(PaySwitchError::InvalidAddress(format!("invalid Solana address: {}", addr)))
+        Err(PaySwitchError::InvalidAddress(format!(
+            "invalid Solana address: {}",
+            addr
+        )))
     }
 }
 
@@ -67,8 +78,17 @@ impl StablecoinAdapter {
             _ => validate_evm_address(&proof.to_address)?,
         }
         if proof.amount_micros == 0 {
-            return Err(PaySwitchError::InvalidRailRequest("zero stablecoin amount".into()));
+            return Err(PaySwitchError::InvalidRailRequest(
+                "zero stablecoin amount".into(),
+            ));
         }
+        if proof.tx_hash.trim().is_empty() {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "empty transaction hash".into(),
+            ));
+        }
+        // NOTE: `confirmations` is whatever the caller put in the proof; confirm it against a chain
+        // node (see `EvmJsonRpcClient`) before crediting anything.
         Ok(proof.confirmations >= self.min_confirmations)
     }
 }
@@ -88,20 +108,6 @@ impl RailAdapter for StablecoinAdapter {
     }
 }
 
-/// JSON-RPC 2.0 request builder for `bitcoind` (`getblockchaininfo`, `getrawtransaction`, `sendrawtransaction`).
-pub fn build_bitcoind_rpc(method: &str, params: Value, id: u64) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params
-    })
-}
-
-/// LND REST `/v1/channels/transactions` payment request payload.
-pub fn build_lnd_pay_payload(payment_request: &str, fee_limit_sats: u64) -> Value {
-    json!({
-        "payment_request": payment_request,
-        "fee_limit": { "fixed": fee_limit_sats.to_string() }
-    })
-}
+// The Bitcoin/Lightning request builders live with the other node clients; re-exported here so
+// existing `adapters::stablecoin::build_*` paths keep working.
+pub use crate::adapters::transport::{build_bitcoind_rpc, build_lnd_pay_payload};

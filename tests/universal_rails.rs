@@ -53,7 +53,9 @@ fn test_iso20022_pacs008_and_camt053_xml() {
     );
     let xml = pacs.to_xml();
     assert!(xml.contains("<FIToFICstmrCdtTrf>"));
-    assert!(xml.contains("Ccy=\"EUR\">25000<"));
+    // ISO 20022 amounts are decimal major units, not atomic integers.
+    assert!(xml.contains("Ccy=\"EUR\">250.00<"));
+    assert!(pacs.validate().is_ok());
 
     let stmt = Camt053BankStatement {
         statement_id: "STMT-2026-12".into(),

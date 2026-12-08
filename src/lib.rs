@@ -8,6 +8,10 @@ pub mod router;
 pub mod adapters;
 pub mod wal;
 pub mod compliance;
+pub mod auth;
+pub mod metrics;
+pub mod worker;
+pub mod ha;
 pub mod server;
 
 pub use adapters::iso20022::{Pacs002StatusReport, Pacs008CreditTransfer, TransactionStatus};

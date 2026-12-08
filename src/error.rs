@@ -12,9 +12,6 @@ pub enum PaySwitchError {
     #[error("Currency mismatch: expected {0}, got {1}")]
     CurrencyMismatch(String, String),
 
-    #[error("Ledger entry unbalanced: total debit {0} != total credit {1}")]
-    UnbalancedEntry(u128, u128),
-
     #[error("Account is frozen or closed: {0}")]
     AccountSuspended(Uuid),
 
@@ -24,8 +21,26 @@ pub enum PaySwitchError {
     #[error("Duplicate transfer ID: {0}")]
     DuplicateTransfer(Uuid),
 
+    #[error("Duplicate account ID: {0}")]
+    DuplicateAccount(Uuid),
+
     #[error("Transfer already committed or canceled: {0}")]
     InvalidTransferState(Uuid),
+
+    #[error("Amount must be strictly positive")]
+    InvalidAmount,
+
+    #[error("Arithmetic overflow")]
+    Overflow,
+
+    #[error("Idempotency key '{0}' was already used with different request parameters")]
+    IdempotencyKeyReuse(String),
+
+    #[error("Idempotency key must be 1..=128 characters")]
+    InvalidIdempotencyKey,
+
+    #[error("Compliance rejection: {0}")]
+    Compliance(String),
 
     #[error("Invalid settlement address: {0}")]
     InvalidAddress(String),

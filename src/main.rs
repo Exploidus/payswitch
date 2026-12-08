@@ -1,14 +1,45 @@
 // Copyright (C) 2026 Rahad Bhuiya (Exploidus Labs) <rahadbhuiya2021@gmail.com>
 // Licensed under the GNU AGPL-3.0-or-later with Dual Commercial Licensing terms.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use payswitch::adapters::bitcoin::BtcNetwork;
+use payswitch::adapters::instant_mfs::InstantRail;
+use payswitch::auth::{ApiRole, AuthRegistry, RateLimiter};
+use payswitch::server::create_protected_router;
 use payswitch::{
-    create_router, AccountType, Amount, AppState, ComplianceEngine, CompliancePolicy,
-    Currency, Ledger, WalRecord, WriteAheadLog,
+    create_router, AccountType, Amount, AppState, ComplianceEngine, CompliancePolicy, Currency,
+    Ledger, WriteAheadLog,
 };
-use tracing::{info, Level};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
+use uuid::Uuid;
+
+/// Fixed IDs so the optional demo accounts are created once and survive restarts via the WAL.
+const DEMO_NOSTRO_ID: u128 = 0x5041_5953_5749_5443_4800_0000_0000_0001;
+const DEMO_REVENUE_ID: u128 = 0x5041_5953_5749_5443_4800_0000_0000_0002;
+const DEMO_MERCHANT_ID: u128 = 0x5041_5953_5749_5443_4800_0000_0000_0003;
+
+const MIN_API_KEY_LEN: usize = 16;
+
+fn env_flag(name: &str) -> bool {
+    matches!(
+        std::env::var(name).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+    )
+}
+
+fn parse_btc_network(value: &str) -> Result<BtcNetwork, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "mainnet" => Ok(BtcNetwork::Mainnet),
+        "testnet" => Ok(BtcNetwork::Testnet),
+        "regtest" => Ok(BtcNetwork::Regtest),
+        other => Err(format!(
+            "PAYSWITCH_BTC_NETWORK must be mainnet, testnet or regtest (got '{}')",
+            other
+        )),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,79 +48,156 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .finish();
     tracing::subscriber::set_global_default(subscriber)?;
 
-    info!("Initializing PaySwitch Sovereign Financial Node v0.1.0...");
+    info!(
+        "Initializing PaySwitch Sovereign Financial Node v{}...",
+        env!("CARGO_PKG_VERSION")
+    );
 
     let ledger = Arc::new(Ledger::new());
 
-    // 1. Initialize Durable Write-Ahead Log
-    let wal_path = std::env::var("PAYSWITCH_WAL_PATH").unwrap_or_else(|_| "payswitch.wal".to_string());
-    let wal = match WriteAheadLog::open(&wal_path) {
+    // 1. Durable Write-Ahead Log: replay first, then attach so replayed records are not re-journaled.
+    //    A financial node must not silently run without durability, so failure to open the WAL or to
+    //    replay it aborts startup unless in-memory mode is explicitly requested.
+    let wal_path =
+        std::env::var("PAYSWITCH_WAL_PATH").unwrap_or_else(|_| "payswitch.wal".to_string());
+    match WriteAheadLog::open(&wal_path) {
         Ok(w) => {
             info!("WAL storage initialized at '{}'", wal_path);
             let records = w.recover()?;
             if !records.is_empty() {
-                info!("Replaying {} WAL records to reconstruct state...", records.len());
-                for record in records {
-                    match record {
-                        WalRecord::CreateAccount { id, account_type, currency } => {
-                            ledger.create_account_with_id(id, account_type, currency);
-                        }
-                        WalRecord::CreditInbound { account_id, amount, currency } => {
-                            let _ = ledger.credit_inbound_settlement(account_id, amount, currency);
-                        }
-                        WalRecord::Transfer(tx) => {
-                            let _ = ledger.execute_transfer(
-                                tx.debit_account_id,
-                                tx.credit_account_id,
-                                tx.amount,
-                                tx.currency,
-                            );
-                        }
-                    }
+                info!(
+                    "Replaying {} WAL records to reconstruct state...",
+                    records.len()
+                );
+                for (index, record) in records.into_iter().enumerate() {
+                    ledger
+                        .apply_wal_record(record)
+                        .map_err(|e| format!("WAL replay failed at record #{}: {}", index, e))?;
                 }
                 info!("WAL replay completed successfully.");
             }
-            Some(Arc::new(w))
+            ledger.attach_wal(Arc::new(w));
+        }
+        Err(e) if env_flag("PAYSWITCH_ALLOW_IN_MEMORY") => {
+            warn!(
+                "Failed to initialize WAL ({}); running IN-MEMORY ONLY, all state is lost on exit",
+                e
+            );
         }
         Err(e) => {
-            tracing::warn!("Failed to initialize WAL (running in-memory only): {}", e);
-            None
+            return Err(format!(
+                "cannot open WAL at '{}': {} (set PAYSWITCH_ALLOW_IN_MEMORY=1 to run without durability)",
+                wal_path, e
+            )
+            .into());
         }
-    };
+    }
 
     // 2. Initialize Compliance & AML Engine
     let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
     info!("Compliance and AML Watchlist Screening Engine active.");
 
-    // 3. Establish Default Platform Accounts for Demonstration
-    let nostro_usd = ledger.create_account(AccountType::Asset, Currency::USD);
-    let platform_revenue_usd = ledger.create_account(AccountType::Equity, Currency::USD);
-    let merchant_usd = ledger.create_account(AccountType::Liability, Currency::USD);
+    // 3. Optional demonstration accounts (opt-in; journaled through the WAL like any other write).
+    if env_flag("PAYSWITCH_DEMO") {
+        let nostro_usd = Uuid::from_u128(DEMO_NOSTRO_ID);
+        let platform_revenue_usd = Uuid::from_u128(DEMO_REVENUE_ID);
+        let merchant_usd = Uuid::from_u128(DEMO_MERCHANT_ID);
 
-    let initial_reserve = Amount(100_000 * Currency::USD.atomic_multiplier()); // $100,000.00
-    ledger.credit_inbound_settlement(nostro_usd, initial_reserve, Currency::USD)?;
+        if ledger.get_account(nostro_usd).is_err() {
+            ledger.create_account_with_id(nostro_usd, AccountType::Asset, Currency::USD)?;
+            ledger.create_account_with_id(
+                platform_revenue_usd,
+                AccountType::Equity,
+                Currency::USD,
+            )?;
+            ledger.create_account_with_id(merchant_usd, AccountType::Liability, Currency::USD)?;
+            let initial_reserve = Amount(100_000 * Currency::USD.atomic_multiplier()); // $100,000.00
+            ledger.credit_inbound_settlement(nostro_usd, initial_reserve, Currency::USD)?;
+            info!("Demonstration accounts provisioned with a $100,000.00 USD nostro reserve.");
+        }
+        info!("  - Inbound Nostro Reserve [USD]: {}", nostro_usd);
+        info!("  - Platform Fee Account   [USD]: {}", platform_revenue_usd);
+        info!("  - Demonstration Merchant [USD]: {}", merchant_usd);
+    }
 
-    info!("Demonstration Platform Accounts Provisioned:");
-    info!("  - Inbound Nostro Reserve [USD]: {}", nostro_usd);
-    info!("  - Platform Fee Account   [USD]: {}", platform_revenue_usd);
-    info!("  - Demonstration Merchant [USD]: {}", merchant_usd);
-    info!("  - Initial Nostro Reserve: $100,000.00 USD");
-
-    // 4. Assemble Server State and Start High-Throughput HTTP REST API
-    let state = Arc::new(AppState {
-        ledger,
-        wal,
-        compliance,
-    });
-
-    let app = create_router(state);
-
-    let port: u16 = std::env::var("PORT")
+    // 4. API security configuration.
+    let api_key = std::env::var("PAYSWITCH_API_KEY")
         .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
+        .filter(|k| !k.is_empty());
+    if let Some(ref key) = api_key {
+        if key.len() < MIN_API_KEY_LEN {
+            return Err(format!(
+                "PAYSWITCH_API_KEY must be at least {} characters",
+                MIN_API_KEY_LEN
+            )
+            .into());
+        }
+    }
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let bind_ip: IpAddr = std::env::var("PAYSWITCH_BIND")
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+        .parse()
+        .map_err(|e| format!("invalid PAYSWITCH_BIND: {}", e))?;
+    if api_key.is_none() && !bind_ip.is_loopback() {
+        return Err(
+            "refusing to listen on a non-loopback address without PAYSWITCH_API_KEY: \
+             the API can move money and is unauthenticated"
+                .into(),
+        );
+    }
+    if api_key.is_none() {
+        warn!(
+            "PAYSWITCH_API_KEY is not set: API is UNAUTHENTICATED and only reachable from loopback"
+        );
+    }
+
+    let btc_network = match std::env::var("PAYSWITCH_BTC_NETWORK") {
+        Ok(v) => parse_btc_network(&v)?,
+        Err(_) => BtcNetwork::Mainnet,
+    };
+
+    // 5. Assemble Server State and start the HTTP REST API.
+    let mut state = AppState::new(ledger, compliance).with_btc_network(btc_network);
+    if let Some(key) = api_key {
+        state = state.with_api_key(key);
+    }
+    for (rail, name) in [
+        (InstantRail::Upi, "UPI"),
+        (InstantRail::Pix, "PIX"),
+        (InstantRail::Bkash, "BKASH"),
+        (InstantRail::Nagad, "NAGAD"),
+        (InstantRail::MPesa, "MPESA"),
+        (InstantRail::FedNow, "FEDNOW"),
+    ] {
+        if let Ok(secret) = std::env::var(format!("PAYSWITCH_WEBHOOK_SECRET_{}", name)) {
+            if !secret.is_empty() {
+                state = state.with_webhook_secret(rail, secret.into_bytes());
+            }
+        }
+    }
+
+    let state = Arc::new(state);
+    let app = if let (Ok(key_id), Ok(secret)) = (
+        std::env::var("PAYSWITCH_AUTH_KEY_ID"),
+        std::env::var("PAYSWITCH_AUTH_SECRET"),
+    ) {
+        let auth = Arc::new(AuthRegistry::new(300));
+        auth.register_key(key_id, secret.into_bytes(), ApiRole::Admin);
+        let limiter = Arc::new(RateLimiter::new(1000, 60));
+        info!("HMAC-SHA256 API authentication and rate limiting ENABLED.");
+        create_protected_router(state, auth, Some(limiter))
+    } else {
+        create_router(state)
+    };
+
+    let port: u16 = match std::env::var("PORT") {
+        Ok(p) => p
+            .parse()
+            .map_err(|e| format!("invalid PORT '{}': {}", p, e))?,
+        Err(_) => 8080,
+    };
+
+    let addr = SocketAddr::new(bind_ip, port);
     info!("PaySwitch Ingress API server listening on http://{}", addr);
     info!("Available API Endpoints:");
     info!("  - GET  /health");
@@ -97,11 +205,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("  - GET  /api/v1/accounts/:id");
     info!("  - POST /api/v1/accounts/:id/credit");
     info!("  - POST /api/v1/transfers");
+    info!("  - POST /api/v1/holds/:id/commit | /void");
     info!("  - POST /api/v1/settlements/cross-border");
+    info!("  - POST /api/v1/btc/payout | /lightning/pay | /stablecoin/payout");
     info!("  - GET  /api/v1/audit/tip");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("Shutdown signal received; draining in-flight requests");
+        })
+        .await?;
 
     Ok(())
 }

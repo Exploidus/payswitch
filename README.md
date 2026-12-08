@@ -35,3 +35,20 @@ ledger_transfer_throughput: [469.99 ns  908.44 ns  1.8782 us]
 ## License
 
 `AGPL-3.0-or-later` (see `LICENSE` and `LICENSE-COMMERCIAL.md`).
+
+## Configuration
+
+The node is configured through environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PAYSWITCH_WAL_PATH` | `payswitch.wal` | Write-ahead log file. The node refuses to start if it cannot be opened or replayed. |
+| `PAYSWITCH_ALLOW_IN_MEMORY` | unset | Set to `1` to run without durability (all state is lost on exit). |
+| `PAYSWITCH_API_KEY` | unset | Required for every `/api/v1/*` request (`Authorization: Bearer <key>` or `X-API-Key`), min. 16 characters. |
+| `PAYSWITCH_BIND` | `127.0.0.1` | Listen address. A non-loopback address requires `PAYSWITCH_API_KEY`. |
+| `PORT` | `8080` | Listen port. |
+| `PAYSWITCH_BTC_NETWORK` | `mainnet` | `mainnet`, `testnet` or `regtest` for the BTC/Lightning payout endpoints. |
+| `PAYSWITCH_WEBHOOK_SECRET_<RAIL>` | unset | Server-side webhook signing secret per rail (`UPI`, `PIX`, `BKASH`, `NAGAD`, `MPESA`, `FEDNOW`). |
+| `PAYSWITCH_DEMO` | unset | Set to `1` to provision fixed demo accounts with a $100,000 USD nostro reserve. |
+
+BTC payouts (`/api/v1/btc/payout`) create a *pending hold*; finalise it with `POST /api/v1/holds/:id/commit` or release it with `POST /api/v1/holds/:id/void`.
