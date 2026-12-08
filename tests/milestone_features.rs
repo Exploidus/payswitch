@@ -139,6 +139,20 @@ fn test_pacs009_and_mfs_sandbox_simulator() {
     let adapter = InstantMfsAdapter::new(InstantRail::Nagad, b"nagad-sandbox-secret".as_slice());
     let ev = adapter.verify_and_parse_webhook(&raw, &sig).unwrap();
     assert_eq!(ev.external_tx_id, "NGD-999");
+
+    let mut batch = payswitch::adapters::npsb::BeftnBatch::new("BFT-001", "010260123").unwrap();
+    batch
+        .add_entry(payswitch::adapters::npsb::BeftnEntry {
+            trace_number: "TRC-1".into(),
+            receiving_routing: "090270456".into(),
+            receiving_account: "1234567890".into(),
+            receiver_name: "Exploidus Merchant".into(),
+            amount_paisa: 125_000,
+        })
+        .unwrap();
+    let payload = batch.to_clearing_payload().unwrap();
+    assert!(payload.contains("HDR|BEFTN|BFT-001|010260123"));
+    assert!(payload.contains("TRL|1|1250.00"));
 }
 
 #[tokio::test]

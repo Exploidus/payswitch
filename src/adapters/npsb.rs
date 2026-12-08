@@ -110,3 +110,87 @@ impl DomesticSettlementInstruction {
         })
     }
 }
+
+/// BEFTN (Bangladesh Electronic Funds Transfer Network) batch clearing entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeftnEntry {
+    pub trace_number: String,
+    pub receiving_routing: String,
+    pub receiving_account: String,
+    pub receiver_name: String,
+    pub amount_paisa: u128,
+}
+
+/// BEFTN clearing batch builder for Bangladesh Bank bulk EFT settlement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeftnBatch {
+    pub batch_id: String,
+    pub originating_routing: String,
+    pub entries: Vec<BeftnEntry>,
+}
+
+impl BeftnBatch {
+    pub fn new(
+        batch_id: impl Into<String>,
+        originating_routing: impl Into<String>,
+    ) -> Result<Self, PaySwitchError> {
+        let orig = originating_routing.into();
+        if orig.len() != 9 || !orig.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN originating routing number must be 9 digits".into(),
+            ));
+        }
+        Ok(Self {
+            batch_id: batch_id.into(),
+            originating_routing: orig,
+            entries: Vec::new(),
+        })
+    }
+
+    pub fn add_entry(&mut self, entry: BeftnEntry) -> Result<(), PaySwitchError> {
+        if entry.receiving_routing.len() != 9
+            || !entry.receiving_routing.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN receiving routing number must be 9 digits".into(),
+            ));
+        }
+        if entry.receiving_account.trim().is_empty() || entry.amount_paisa == 0 {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN entry requires non-empty account and positive amount".into(),
+            ));
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn total_amount_paisa(&self) -> Result<u128, PaySwitchError> {
+        self.entries
+            .iter()
+            .try_fold(0u128, |acc, e| acc.checked_add(e.amount_paisa))
+            .ok_or(PaySwitchError::Overflow)
+    }
+
+    /// Formats a deterministic pipe-delimited BEFTN clearing batch payload with header and trailer.
+    pub fn to_clearing_payload(&self) -> Result<String, PaySwitchError> {
+        let total = self.total_amount_paisa()?;
+        let mut lines = Vec::with_capacity(self.entries.len() + 2);
+        lines.push(format!("HDR|BEFTN|{}|{}", self.batch_id, self.originating_routing));
+        for e in &self.entries {
+            lines.push(format!(
+                "ENT|{}|{}|{}|{}|{}",
+                e.trace_number,
+                e.receiving_routing,
+                e.receiving_account,
+                e.receiver_name,
+                crate::currency::Currency::BDT.format_atomic(e.amount_paisa),
+            ));
+        }
+        lines.push(format!(
+            "TRL|{}|{}",
+            self.entries.len(),
+            crate::currency::Currency::BDT.format_atomic(total),
+        ));
+        Ok(lines.join("\n"))
+    }
+}
