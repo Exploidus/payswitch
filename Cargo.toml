@@ -1,6 +1,6 @@
 [package]
 name = "payswitch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["Rahad Bhuiya <rahadbhuiya2021@gmail.com>"]
 description = "Deterministic, sub-millisecond cross-border financial switching and double-entry settlement engine in Rust"
