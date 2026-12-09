@@ -53,7 +53,7 @@ The node is configured through environment variables:
 | `PAYSWITCH_SNAPSHOT_KEY` | unset | Min. 16 chars. Enables signed full snapshots: the node boots from the newest snapshot plus the WAL written after it. If a snapshot exists next to the WAL and no key is set, startup is refused. |
 | `PAYSWITCH_CHECKPOINT_INTERVAL_SECS` | unset | With a snapshot key, writes a signed snapshot and compacts the WAL every N seconds (one atomic checkpoint; the ledger lock is held while it runs). |
 | `PAYSWITCH_FEE_ACCOUNT_ID` | unset | Account that always receives the FX platform fee on capture; a caller-supplied `platform_fee_id` that differs is rejected. |
-| `PAYSWITCH_QUEUE_PATH` | `payswitch.queue.json` | Durable settlement-worker queue. Jobs are added via `POST /api/v1/settlements/btc/confirm` (destination and amount come from the server-side payout record). |
+| `PAYSWITCH_QUEUE_PATH` | `payswitch.queue.json` | Durable settlement-worker queue. Jobs are added via `POST /api/v1/settlements/btc/confirm` (destination and amount come from the server-side payout record; one on-chain transaction can settle only one hold). `credit` and manual hold `commit`/`void` require the Admin role in HMAC mode. |
 | `PAYSWITCH_BITCOIND_RPC` / `_USER` / `_PASS`, `PAYSWITCH_EVM_RPC` | unset | RPC endpoints for the settlement worker. Without them the worker does not run and confirmations stay queued. |
 
 BTC payouts (`/api/v1/btc/payout`) create a *pending hold*; finalise it with `POST /api/v1/holds/:id/commit` or release it with `POST /api/v1/holds/:id/void`.

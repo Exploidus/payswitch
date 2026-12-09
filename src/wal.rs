@@ -520,6 +520,12 @@ fn boot_core(
                     snapshot_ids = Some((id, full.previous_checkpoint_id));
                 }
                 ledger.restore_full_snapshot(full);
+                // The snapshot is authenticated, but never boot a ledger that violates double-entry.
+                if !ledger.verify_ledger_invariants() {
+                    return Err(PaySwitchError::Internal(
+                        "restored snapshot violates ledger invariants".into(),
+                    ));
+                }
             }
             None => ledger.restore_snapshot(snap.accounts, snap.merkle_tip),
         }

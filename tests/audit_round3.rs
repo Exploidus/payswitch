@@ -470,3 +470,101 @@ async fn replication_feed_requires_admin_role_and_is_paged() {
     let json: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(json["data"].as_array().unwrap().len(), 2);
 }
+
+// ---------------------------------------------------------------- round 4
+
+#[tokio::test]
+async fn one_transaction_can_only_settle_one_hold() {
+    let queue_path = std::env::temp_dir().join(format!("payswitch_r4_q_{}.json", Uuid::new_v4()));
+    let queue = Arc::new(SettlementQueue::open(&queue_path).unwrap());
+    let state = Arc::new(new_state().with_settlement_queue(queue.clone()));
+    let (hold_a, hold_b) = (Uuid::new_v4(), Uuid::new_v4());
+    for hold in [hold_a, hold_b] {
+        state.btc_payout_expectations.lock().insert(
+            hold,
+            BtcPayoutExpectation {
+                address: "bc1qmerchant".into(),
+                amount_sats: 20_000,
+                required_confirmations: 3,
+            },
+        );
+    }
+    let app = create_router(state);
+    let txid = "cd".repeat(32);
+
+    let (st, _) = send(&app, "POST", "/api/v1/settlements/btc/confirm", Some(json!({
+        "hold_transfer_id": hold_a, "txid": txid
+    }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    // The very same payment (any letter case) cannot be presented as proof for a second hold.
+    let (st, _) = send(&app, "POST", "/api/v1/settlements/btc/confirm", Some(json!({
+        "hold_transfer_id": hold_b, "txid": txid.to_ascii_uppercase()
+    }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(queue.pending_len(), 1);
+
+    let _ = std::fs::remove_file(&queue_path);
+}
+
+#[test]
+fn replay_cache_covers_the_whole_acceptance_window_of_a_future_dated_request() {
+    // A request dated `now + skew` stays acceptable until `now + 2 * skew`; its signature must
+    // be remembered for that long, not only for `skew` seconds after arrival.
+    let auth = AuthRegistry::new(2);
+    auth.register_key("op", b"operator-secret-key".as_slice(), ApiRole::Operator);
+    let ts = Utc::now().timestamp() + 2;
+    let sig = AuthRegistry::sign_payload(b"operator-secret-key", ts, "POST", "/api/v1/accounts", b"{}");
+    let call = || {
+        auth.verify_request("op", ts, "POST", "/api/v1/accounts", b"{}", &sig, ApiRole::Operator)
+    };
+    assert!(call().is_ok());
+    assert!(call().is_err());
+    std::thread::sleep(std::time::Duration::from_millis(3100));
+    // Timestamp is still inside the window (now - ts <= skew) but the signature was already used.
+    assert!(call().is_err());
+}
+
+#[tokio::test]
+async fn operator_cannot_mint_funds_or_manually_settle_holds() {
+    let state = Arc::new(new_state());
+    let auth = Arc::new(AuthRegistry::new(300));
+    auth.register_key("op", b"operator-secret-key".as_slice(), ApiRole::Operator);
+    auth.register_key("adm", b"admin-secret-key-1".as_slice(), ApiRole::Admin);
+    let app = create_protected_router(state, auth, None);
+
+    let ts = Utc::now().timestamp();
+    let id = Uuid::new_v4();
+    let post = |key: &str, secret: &[u8], path: &str| {
+        let body = b"{}".to_vec();
+        let sig = AuthRegistry::sign_payload(secret, ts, "POST", path, &body);
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("X-PaySwitch-Key-Id", key)
+            .header("X-PaySwitch-Timestamp", ts.to_string())
+            .header("X-PaySwitch-Signature", sig)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for path in [
+        format!("/api/v1/accounts/{id}/credit"),
+        format!("/api/v1/holds/{id}/commit"),
+        format!("/api/v1/holds/{id}/void"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post("op", b"operator-secret-key", &path))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        // Admin passes authorization (the request then fails on its own merits, not with 401/403).
+        let resp = app
+            .clone()
+            .oneshot(post("adm", b"admin-secret-key-1", &path))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}

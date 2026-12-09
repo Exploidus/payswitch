@@ -1,6 +1,6 @@
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::instant_mfs::{hmac_sha256_hex, verify_hmac_sha256_hex};
@@ -27,26 +27,33 @@ impl ApiRole {
     }
 }
 
-/// Replay protection store: a map for O(1) lookups plus a time-ordered queue for O(1) amortised
-/// expiry (each entry is inspected once when it expires, never rescanned per request).
+/// Replay protection store. An entry must live exactly as long as its signature could still pass
+/// the timestamp check, i.e. until `timestamp + max_clock_skew`. That moment is NOT the insertion
+/// time: a request dated `now + skew` stays acceptable until `now + 2 * skew`, so entries are
+/// indexed by their own expiry (not by arrival order) and purged in expiry order.
 #[derive(Default)]
 struct ReplayCache {
     seen: HashMap<(String, String), i64>,
-    order: VecDeque<(i64, (String, String))>,
+    by_expiry: BTreeMap<i64, Vec<(String, String)>>,
 }
 
 impl ReplayCache {
-    fn purge(&mut self, now: i64, ttl: i64) {
-        while let Some((ts, _)) = self.order.front() {
-            if now.saturating_sub(*ts) <= ttl {
+    fn purge(&mut self, now: i64) {
+        while let Some(expiry) = self.by_expiry.keys().next().copied() {
+            if expiry >= now {
                 break;
             }
-            if let Some((ts, key)) = self.order.pop_front() {
-                if self.seen.get(&key) == Some(&ts) {
+            if let Some(keys) = self.by_expiry.remove(&expiry) {
+                for key in keys {
                     self.seen.remove(&key);
                 }
             }
         }
+    }
+
+    fn insert(&mut self, key: (String, String), expiry: i64) {
+        self.seen.insert(key.clone(), expiry);
+        self.by_expiry.entry(expiry).or_default().push(key);
     }
 }
 
@@ -159,8 +166,7 @@ impl AuthRegistry {
         // is saturated with live entries, new requests are refused instead.
         {
             let mut cache = self.seen_signatures.lock();
-            let ttl = self.max_clock_skew_secs as i64;
-            cache.purge(now, ttl);
+            cache.purge(now);
             let cache_key = (key_id.to_string(), signature_hex.to_ascii_lowercase());
             if cache.seen.contains_key(&cache_key) {
                 return Err((
@@ -176,8 +182,8 @@ impl AuthRegistry {
                     ),
                 ));
             }
-            cache.seen.insert(cache_key.clone(), now);
-            cache.order.push_back((now, cache_key));
+            let expiry = timestamp.saturating_add(self.max_clock_skew_secs.min(i64::MAX as u64) as i64);
+            cache.insert(cache_key, expiry);
         }
 
         if !role.allows(required_role) {

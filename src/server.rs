@@ -531,7 +531,11 @@ async fn commit_hold_handler(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Transfer> {
     match state.ledger.commit_hold(id) {
-        Ok(t) => ok(StatusCode::OK, t),
+        Ok(t) => {
+            // A resolved hold no longer awaits on-chain confirmation.
+            state.btc_payout_expectations.lock().remove(&id);
+            ok(StatusCode::OK, t)
+        }
         Err(e) => fail(e),
     }
 }
@@ -541,7 +545,11 @@ async fn void_hold_handler(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Transfer> {
     match state.ledger.void_hold(id) {
-        Ok(t) => ok(StatusCode::OK, t),
+        Ok(t) => {
+            // A resolved hold no longer awaits on-chain confirmation.
+            state.btc_payout_expectations.lock().remove(&id);
+            ok(StatusCode::OK, t)
+        }
         Err(e) => fail(e),
     }
 }
@@ -605,6 +613,12 @@ async fn btc_payout_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<BtcPayoutRequest>,
 ) -> ApiResult<BtcPayoutResponse> {
+    if state.btc_payout_expectations.lock().len() >= MAX_PENDING_RECORDS {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many unconfirmed BTC payouts; confirm or void some first",
+        );
+    }
     let adapter = BitcoinOnChainAdapter::new(state.btc_network, BTC_REQUIRED_CONFIRMATIONS);
     let plan = match adapter.prepare_payout(
         &req.destination_address,
@@ -640,17 +654,14 @@ async fn btc_payout_handler(
         Ok(transfer) => {
             state.metrics.btc_payouts_total.fetch_add(1, Ordering::Relaxed);
             {
-                let mut map = state.btc_payout_expectations.lock();
-                if map.len() < MAX_PENDING_RECORDS {
-                    map.insert(
-                        transfer.id,
-                        BtcPayoutExpectation {
-                            address: req.destination_address.clone(),
-                            amount_sats: plan.target_sats,
-                            required_confirmations: BTC_REQUIRED_CONFIRMATIONS,
-                        },
-                    );
-                }
+                state.btc_payout_expectations.lock().insert(
+                    transfer.id,
+                    BtcPayoutExpectation {
+                        address: req.destination_address.clone(),
+                        amount_sats: plan.target_sats,
+                        required_confirmations: BTC_REQUIRED_CONFIRMATIONS,
+                    },
+                );
             }
             ok(
                 StatusCode::CREATED,
@@ -1213,8 +1224,14 @@ async fn auth_rate_limit_middleware(
         return Ok(next.run(req).await);
     }
 
-    let required_role = if path.starts_with("/api/v1/replication/") {
+    let admin_only = path.starts_with("/api/v1/replication/")
         // Replication exposes the full WAL; it is not an ordinary read-only endpoint.
+        || (path.starts_with("/api/v1/accounts/") && path.ends_with("/credit"))
+        // Minting inbound funds and manually committing/voiding holds bypass the on-chain
+        // verification path, so they are not day-to-day Operator actions.
+        || (path.starts_with("/api/v1/holds/")
+            && (path.ends_with("/commit") || path.ends_with("/void")));
+    let required_role = if admin_only {
         ApiRole::Admin
     } else if req.method() == Method::GET {
         ApiRole::Auditor

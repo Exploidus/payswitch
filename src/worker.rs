@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,6 +40,16 @@ pub enum SettlementJob {
         #[serde(default)]
         expected_amount: Option<u128>,
     },
+}
+
+impl SettlementJob {
+    /// Lower-cased on-chain transaction reference of this job.
+    fn tx_ref(&self) -> String {
+        match self {
+            SettlementJob::BtcHoldConfirmation { txid, .. } => txid.to_ascii_lowercase(),
+            SettlementJob::EvmHoldConfirmation { tx_hash, .. } => tx_hash.to_ascii_lowercase(),
+        }
+    }
 }
 
 /// `keccak256("Transfer(address,address,uint256)")`.
@@ -157,12 +167,16 @@ fn parse_hex_u64(v: &Value) -> Option<u64> {
 struct QueueSnapshot {
     pending: VecDeque<SettlementJob>,
     dead_letters: Vec<SettlementJob>,
+    /// Transactions that already released a hold; one transaction may settle only ONE hold.
+    #[serde(default)]
+    completed_txs: HashSet<String>,
 }
 
 #[derive(Default)]
 pub struct SettlementQueue {
     pending: Mutex<VecDeque<SettlementJob>>,
     dead_letters: Mutex<Vec<SettlementJob>>,
+    completed_txs: Mutex<HashSet<String>>,
     persist_path: Option<PathBuf>,
     /// Serialises writers so concurrent persists never share the same temp file.
     io_lock: Mutex<()>,
@@ -190,6 +204,7 @@ impl SettlementQueue {
         Ok(Self {
             pending: Mutex::new(snap.pending),
             dead_letters: Mutex::new(snap.dead_letters),
+            completed_txs: Mutex::new(snap.completed_txs),
             persist_path: Some(path_buf),
             io_lock: Mutex::new(()),
         })
@@ -207,6 +222,7 @@ impl SettlementQueue {
         let snap = QueueSnapshot {
             pending,
             dead_letters: self.dead_letters.lock().clone(),
+            completed_txs: self.completed_txs.lock().clone(),
         };
         let bytes = serde_json::to_vec_pretty(&snap).map_err(|e| {
             PaySwitchError::Internal(format!("Failed to encode settlement queue: {}", e))
@@ -250,8 +266,20 @@ impl SettlementQueue {
 
     /// Durable enqueue: the job is written to disk BEFORE it becomes visible to the worker, and
     /// is not queued at all if that write fails.
+    ///
+    /// A transaction that is already queued, dead-lettered or was already used to release a hold
+    /// is refused: otherwise one real payment could be presented as the proof for many holds.
     pub fn try_enqueue(&self, job: SettlementJob) -> Result<(), PaySwitchError> {
         let _guard = self.io_lock.lock();
+        let tx = job.tx_ref();
+        let known = self.completed_txs.lock().contains(&tx)
+            || self.pending.lock().iter().any(|j| j.tx_ref() == tx)
+            || self.dead_letters.lock().iter().any(|j| j.tx_ref() == tx);
+        if known {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "transaction is already used by another settlement job".into(),
+            ));
+        }
         self.write_snapshot(Some(&job))?;
         self.pending.lock().push_back(job);
         Ok(())
@@ -334,6 +362,7 @@ impl SettlementQueue {
                                     self.dead_letters.lock().push(job);
                                 } else if ledger.commit_hold(*hold_transfer_id).is_ok() {
                                     committed += 1;
+                                    self.completed_txs.lock().insert(job.tx_ref());
                                 } else {
                                     self.dead_letters.lock().push(job);
                                 }
@@ -395,6 +424,7 @@ impl SettlementQueue {
                                         self.dead_letters.lock().push(job);
                                     } else if ledger.commit_hold(*hold_transfer_id).is_ok() {
                                         committed += 1;
+                                        self.completed_txs.lock().insert(job.tx_ref());
                                     } else {
                                         self.dead_letters.lock().push(job);
                                     }
