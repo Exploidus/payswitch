@@ -30,63 +30,122 @@ pub enum SettlementJob {
         required_confirmations: u64,
         attempts: u32,
         max_attempts: u32,
+        /// ERC-20 token contract that must emit the matching `Transfer` log. REQUIRED.
         #[serde(default)]
         expected_to: Option<String>,
+        /// Recipient address that must appear in the `Transfer` log. REQUIRED.
+        #[serde(default)]
+        expected_recipient: Option<String>,
+        /// Minimum token amount (base units) that must be transferred. REQUIRED.
+        #[serde(default)]
+        expected_amount: Option<u128>,
     },
 }
 
-fn btc_vout_matches(result: &Value, expected_addr: Option<&str>, expected_sats: Option<u64>) -> bool {
-    if expected_addr.is_none() && expected_sats.is_none() {
-        return true;
-    }
+/// `keccak256("Transfer(address,address,uint256)")`.
+const ERC20_TRANSFER_TOPIC: &str =
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+/// A BTC payout is only accepted when the transaction pays AT LEAST `expected_sats` to
+/// `expected_addr`. Missing expectations fail closed: a confirmed but unrelated transaction must
+/// never release a hold.
+fn btc_vout_matches(
+    result: &Value,
+    expected_addr: Option<&str>,
+    expected_sats: Option<u64>,
+) -> bool {
+    let (Some(target), Some(min_sats)) = (expected_addr, expected_sats) else {
+        return false;
+    };
     let Some(vouts) = result["vout"].as_array() else {
         return false;
     };
     vouts.iter().any(|vout| {
-        let addr_ok = match expected_addr {
-            None => true,
-            Some(target) => {
-                let single = vout["scriptPubKey"]["address"].as_str() == Some(target);
-                let multi = vout["scriptPubKey"]["addresses"]
-                    .as_array()
-                    .map(|arr| arr.iter().any(|a| a.as_str() == Some(target)))
-                    .unwrap_or(false);
-                single || multi
-            }
-        };
-        let amt_ok = match expected_sats {
-            None => true,
-            Some(min_sats) => vout["value"]
-                .as_f64()
-                .map(|btc| (btc * 100_000_000.0).round() as u64 >= min_sats)
-                .unwrap_or(false),
-        };
+        let addr_ok = vout["scriptPubKey"]["address"].as_str() == Some(target)
+            || vout["scriptPubKey"]["addresses"]
+                .as_array()
+                .map(|arr| arr.iter().any(|a| a.as_str() == Some(target)))
+                .unwrap_or(false);
+        let amt_ok = vout["value"]
+            .as_f64()
+            .filter(|btc| btc.is_finite() && *btc >= 0.0)
+            .map(|btc| (btc * 100_000_000.0).round() as u64 >= min_sats)
+            .unwrap_or(false);
         addr_ok && amt_ok
     })
 }
 
-fn evm_receipt_matches_to(receipt: &Value, expected_to: Option<&str>) -> bool {
-    let Some(target) = expected_to else {
-        return true;
-    };
-    if receipt["to"]
-        .as_str()
-        .map(|s| s.eq_ignore_ascii_case(target))
-        .unwrap_or(false)
-    {
-        return true;
+fn hex_digits(s: &str) -> &str {
+    s.strip_prefix("0x").unwrap_or(s)
+}
+
+/// Parses a 32-byte ABI word (hex) as an amount; values above `u128::MAX` saturate.
+fn abi_word_to_u128(word: &str) -> Option<u128> {
+    let w = hex_digits(word);
+    if w.is_empty() || w.len() > 64 || !w.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    receipt["logs"]
-        .as_array()
-        .map(|logs| {
-            logs.iter().any(|log| {
-                log["address"]
-                    .as_str()
-                    .map(|s| s.eq_ignore_ascii_case(target))
-                    .unwrap_or(false)
+    let padded = format!("{:0>64}", w);
+    let (hi, lo) = padded.split_at(32);
+    if hi.bytes().any(|b| b != b'0') {
+        return Some(u128::MAX);
+    }
+    u128::from_str_radix(lo, 16).ok()
+}
+
+/// An EVM payout is only accepted when the receipt contains an ERC-20 `Transfer` log emitted by
+/// `expected_to` (the token contract) to `expected_recipient` for at least `expected_amount`.
+/// Missing expectations fail closed.
+fn evm_receipt_matches(
+    receipt: &Value,
+    expected_to: Option<&str>,
+    expected_recipient: Option<&str>,
+    expected_amount: Option<u128>,
+) -> bool {
+    let (Some(token), Some(recipient), Some(min_amount)) =
+        (expected_to, expected_recipient, expected_amount)
+    else {
+        return false;
+    };
+    let recipient = hex_digits(recipient).to_ascii_lowercase();
+    if recipient.len() != 40 || !recipient.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(logs) = receipt["logs"].as_array() else {
+        return false;
+    };
+    logs.iter().any(|log| {
+        let from_token = log["address"]
+            .as_str()
+            .map(|a| a.eq_ignore_ascii_case(token))
+            .unwrap_or(false);
+        let Some(topics) = log["topics"].as_array() else {
+            return false;
+        };
+        if !from_token || topics.len() < 3 {
+            return false;
+        }
+        let is_transfer = topics[0]
+            .as_str()
+            .map(|t| t.eq_ignore_ascii_case(ERC20_TRANSFER_TOPIC))
+            .unwrap_or(false);
+        let to_ok = topics[2]
+            .as_str()
+            .map(|t| {
+                let t = hex_digits(t).to_ascii_lowercase();
+                t.len() == 64
+                    && t.bytes().all(|b| b.is_ascii_hexdigit())
+                    && t[..24].bytes().all(|b| b == b'0')
+                    && t.ends_with(&recipient)
             })
-        })
-        .unwrap_or(false)
+            .unwrap_or(false);
+        let amount_ok = log["data"]
+            .as_str()
+            .and_then(abi_word_to_u128)
+            .map(|v| v >= min_amount)
+            .unwrap_or(false);
+        is_transfer && to_ok && amount_ok
+    })
 }
 
 fn parse_hex_u64(v: &Value) -> Option<u64> {
@@ -105,6 +164,8 @@ pub struct SettlementQueue {
     pending: Mutex<VecDeque<SettlementJob>>,
     dead_letters: Mutex<Vec<SettlementJob>>,
     persist_path: Option<PathBuf>,
+    /// Serialises writers so concurrent persists never share the same temp file.
+    io_lock: Mutex<()>,
 }
 
 impl SettlementQueue {
@@ -130,15 +191,21 @@ impl SettlementQueue {
             pending: Mutex::new(snap.pending),
             dead_letters: Mutex::new(snap.dead_letters),
             persist_path: Some(path_buf),
+            io_lock: Mutex::new(()),
         })
     }
 
-    fn persist(&self) -> Result<(), PaySwitchError> {
+    /// Writes the queue (plus an optional not-yet-queued job) atomically. Caller holds `io_lock`.
+    fn write_snapshot(&self, extra: Option<&SettlementJob>) -> Result<(), PaySwitchError> {
         let Some(ref path) = self.persist_path else {
             return Ok(());
         };
+        let mut pending = self.pending.lock().clone();
+        if let Some(job) = extra {
+            pending.push_back(job.clone());
+        }
         let snap = QueueSnapshot {
-            pending: self.pending.lock().clone(),
+            pending,
             dead_letters: self.dead_letters.lock().clone(),
         };
         let bytes = serde_json::to_vec_pretty(&snap).map_err(|e| {
@@ -159,17 +226,35 @@ impl SettlementQueue {
         std::fs::rename(&tmp, path).map_err(|e| {
             PaySwitchError::Internal(format!("Failed to atomically persist queue: {}", e))
         })?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
-    pub fn enqueue(&self, job: SettlementJob) {
-        self.pending.lock().push_back(job);
-        let _ = self.persist();
+    fn persist(&self) -> Result<(), PaySwitchError> {
+        let _guard = self.io_lock.lock();
+        self.write_snapshot(None)
     }
 
-    pub fn try_enqueue(&self, job: SettlementJob) -> Result<(), PaySwitchError> {
+    /// Best-effort enqueue: the job is always queued in memory, a persistence failure is only logged.
+    /// Use [`try_enqueue`](Self::try_enqueue) when the job must be durable.
+    pub fn enqueue(&self, job: SettlementJob) {
         self.pending.lock().push_back(job);
-        self.persist()
+        if let Err(e) = self.persist() {
+            tracing::warn!("settlement queue persistence failed: {}", e);
+        }
+    }
+
+    /// Durable enqueue: the job is written to disk BEFORE it becomes visible to the worker, and
+    /// is not queued at all if that write fails.
+    pub fn try_enqueue(&self, job: SettlementJob) -> Result<(), PaySwitchError> {
+        let _guard = self.io_lock.lock();
+        self.write_snapshot(Some(&job))?;
+        self.pending.lock().push_back(job);
+        Ok(())
     }
 
     pub fn pending_len(&self) -> usize {
@@ -182,14 +267,31 @@ impl SettlementQueue {
 
     pub fn drain_dead_letters(&self) -> Vec<SettlementJob> {
         let drained = std::mem::take(&mut *self.dead_letters.lock());
-        let _ = self.persist();
+        if let Err(e) = self.persist() {
+            tracing::warn!("settlement queue persistence failed: {}", e);
+        }
         drained
+    }
+
+    /// Re-queues a job that is not ready yet, or dead-letters it for manual review once it has
+    /// used up its attempts. Never touches the ledger: an unconfirmed or unverifiable payout must
+    /// not release funds that may already have left the building.
+    fn retry_or_dead_letter(&self, job: SettlementJob, exhausted: bool) {
+        if exhausted {
+            self.dead_letters.lock().push(job);
+        } else {
+            self.pending.lock().push_back(job);
+        }
     }
 
     /// Processes all currently queued confirmation jobs using the supplied RPC clients.
     ///
     /// - Never aborts the tick on a single job failure; failed/mismatched jobs go to dead-letter.
-    /// - Never auto-voids on RPC/network errors or missing transactions (requires manual review).
+    /// - Never voids a hold because of RPC errors, missing transactions or too few confirmations
+    ///   (the transaction may still confirm later, which would make the funds spendable twice).
+    ///   Only an on-chain revert (`status == 0x0`) releases a hold.
+    /// - A hold is committed only when the transaction demonstrably pays the expected recipient
+    ///   the expected amount; jobs without those expectations are dead-lettered, never committed.
     /// - Computes EVM confirmations from `eth_blockNumber - receipt.blockNumber + 1`.
     pub async fn process_tick(
         &self,
@@ -214,7 +316,9 @@ impl SettlementQueue {
                     expected_amount_sats,
                 } => {
                     let rpc_res = match btc_client {
-                        Some(client) => client.call("getrawtransaction", json!([txid, true]), 1).await,
+                        Some(client) => {
+                            client.call("getrawtransaction", json!([txid, true]), 1).await
+                        }
                         None => Err(PaySwitchError::InvalidRailRequest("no btc_client".into())),
                     };
                     match rpc_res {
@@ -226,7 +330,7 @@ impl SettlementQueue {
                                     expected_address.as_deref(),
                                     *expected_amount_sats,
                                 ) {
-                                    // Payout destination/amount mismatch: move to dead-letter without committing.
+                                    // Wrong destination/amount (or no expectation): manual review.
                                     self.dead_letters.lock().push(job);
                                 } else if ledger.commit_hold(*hold_transfer_id).is_ok() {
                                     committed += 1;
@@ -234,23 +338,16 @@ impl SettlementQueue {
                                     self.dead_letters.lock().push(job);
                                 }
                             } else {
+                                // Mempool / shallow tx: NEVER void, it may still confirm.
                                 *attempts += 1;
-                                if *attempts >= *max_attempts {
-                                    let _ = ledger.void_hold(*hold_transfer_id);
-                                    self.dead_letters.lock().push(job);
-                                } else {
-                                    self.pending.lock().push_back(job);
-                                }
+                                let exhausted = *attempts >= *max_attempts;
+                                self.retry_or_dead_letter(job, exhausted);
                             }
                         }
                         _ => {
-                            // RPC failure or tx not found yet: never auto-void (could confirm later -> double-spend).
                             *attempts += 1;
-                            if *attempts >= *max_attempts {
-                                self.dead_letters.lock().push(job);
-                            } else {
-                                self.pending.lock().push_back(job);
-                            }
+                            let exhausted = *attempts >= *max_attempts;
+                            self.retry_or_dead_letter(job, exhausted);
                         }
                     }
                 }
@@ -261,6 +358,8 @@ impl SettlementQueue {
                     attempts,
                     max_attempts,
                     expected_to,
+                    expected_recipient,
+                    expected_amount,
                 } => {
                     let rpc_res = match evm_client {
                         Some(client) => {
@@ -287,7 +386,12 @@ impl SettlementQueue {
                                     .map(|tx_blk| tip_block - tx_blk + 1)
                                     .unwrap_or(0);
                                 if confs >= *required_confirmations {
-                                    if !evm_receipt_matches_to(receipt, expected_to.as_deref()) {
+                                    if !evm_receipt_matches(
+                                        receipt,
+                                        expected_to.as_deref(),
+                                        expected_recipient.as_deref(),
+                                        *expected_amount,
+                                    ) {
                                         self.dead_letters.lock().push(job);
                                     } else if ledger.commit_hold(*hold_transfer_id).is_ok() {
                                         committed += 1;
@@ -296,30 +400,19 @@ impl SettlementQueue {
                                     }
                                 } else {
                                     *attempts += 1;
-                                    if *attempts >= *max_attempts {
-                                        // Low confirmations: dead-letter for manual review without voiding.
-                                        self.dead_letters.lock().push(job);
-                                    } else {
-                                        self.pending.lock().push_back(job);
-                                    }
+                                    let exhausted = *attempts >= *max_attempts;
+                                    self.retry_or_dead_letter(job, exhausted);
                                 }
                             } else {
                                 *attempts += 1;
-                                if *attempts >= *max_attempts {
-                                    self.dead_letters.lock().push(job);
-                                } else {
-                                    self.pending.lock().push_back(job);
-                                }
+                                let exhausted = *attempts >= *max_attempts;
+                                self.retry_or_dead_letter(job, exhausted);
                             }
                         }
                         _ => {
-                            // RPC error or receipt not mined yet: dead-letter without voiding.
                             *attempts += 1;
-                            if *attempts >= *max_attempts {
-                                self.dead_letters.lock().push(job);
-                            } else {
-                                self.pending.lock().push_back(job);
-                            }
+                            let exhausted = *attempts >= *max_attempts;
+                            self.retry_or_dead_letter(job, exhausted);
                         }
                     }
                 }

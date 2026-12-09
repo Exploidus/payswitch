@@ -1,6 +1,6 @@
-use std::collections::HashMap;
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::instant_mfs::{hmac_sha256_hex, verify_hmac_sha256_hex};
@@ -27,6 +27,29 @@ impl ApiRole {
     }
 }
 
+/// Replay protection store: a map for O(1) lookups plus a time-ordered queue for O(1) amortised
+/// expiry (each entry is inspected once when it expires, never rescanned per request).
+#[derive(Default)]
+struct ReplayCache {
+    seen: HashMap<(String, String), i64>,
+    order: VecDeque<(i64, (String, String))>,
+}
+
+impl ReplayCache {
+    fn purge(&mut self, now: i64, ttl: i64) {
+        while let Some((ts, _)) = self.order.front() {
+            if now.saturating_sub(*ts) <= ttl {
+                break;
+            }
+            if let Some((ts, key)) = self.order.pop_front() {
+                if self.seen.get(&key) == Some(&ts) {
+                    self.seen.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailureKind {
     Unauthorized,
@@ -42,7 +65,7 @@ pub struct ApiCredential {
 
 pub struct AuthRegistry {
     credentials: RwLock<HashMap<String, ApiCredential>>,
-    seen_signatures: RwLock<HashMap<(String, String), i64>>,
+    seen_signatures: Mutex<ReplayCache>,
     max_clock_skew_secs: u64,
 }
 
@@ -50,7 +73,7 @@ impl AuthRegistry {
     pub fn new(max_clock_skew_secs: i64) -> Self {
         Self {
             credentials: RwLock::new(HashMap::new()),
-            seen_signatures: RwLock::new(HashMap::new()),
+            seen_signatures: Mutex::new(ReplayCache::default()),
             max_clock_skew_secs: max_clock_skew_secs.max(0) as u64,
         }
     }
@@ -132,25 +155,29 @@ impl AuthRegistry {
         }
 
         // Replay protection: reject any signature already seen within the active clock-skew window.
+        // The cache is never cleared wholesale (that would reopen the whole replay window); when it
+        // is saturated with live entries, new requests are refused instead.
         {
-            let mut seen = self.seen_signatures.write();
+            let mut cache = self.seen_signatures.lock();
             let ttl = self.max_clock_skew_secs as i64;
-            if seen.len() >= 4096 {
-                seen.retain(|_, &mut ts| now.saturating_sub(ts) <= ttl);
-            }
-            if seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
-                seen.clear();
-            }
+            cache.purge(now, ttl);
             let cache_key = (key_id.to_string(), signature_hex.to_ascii_lowercase());
-            if let Some(&prev_ts) = seen.get(&cache_key) {
-                if now.saturating_sub(prev_ts) <= ttl {
-                    return Err((
-                        AuthFailureKind::Unauthorized,
-                        PaySwitchError::InvalidRailRequest("replayed request signature".into()),
-                    ));
-                }
+            if cache.seen.contains_key(&cache_key) {
+                return Err((
+                    AuthFailureKind::Unauthorized,
+                    PaySwitchError::InvalidRailRequest("replayed request signature".into()),
+                ));
             }
-            seen.insert(cache_key, now);
+            if cache.seen.len() >= MAX_REPLAY_CACHE_ENTRIES {
+                return Err((
+                    AuthFailureKind::Unauthorized,
+                    PaySwitchError::InvalidRailRequest(
+                        "replay cache saturated; retry shortly".into(),
+                    ),
+                ));
+            }
+            cache.seen.insert(cache_key.clone(), now);
+            cache.order.push_back((now, cache_key));
         }
 
         if !role.allows(required_role) {

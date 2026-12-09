@@ -139,11 +139,15 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
         "/btc",
         post(|AxumJson(body): AxumJson<serde_json::Value>| async move {
             let txid = body["params"][0].as_str().unwrap_or("");
-            let confs = if txid == "confirmed-tx" { 6 } else { 0 };
+            let confs = if txid == "stuck-tx" { 0 } else { 6 };
+            let addr = if txid == "wrong-dest-tx" { "bc1qattacker" } else { "bc1qmerchant" };
             AxumJson(json!({
                 "jsonrpc": "2.0",
                 "id": body["id"],
-                "result": { "confirmations": confs },
+                "result": {
+                    "confirmations": confs,
+                    "vout": [{ "value": 0.0002, "scriptPubKey": { "address": addr } }]
+                },
                 "error": null
             }))
         }),
@@ -163,6 +167,8 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
 
     let h_ok = ledger.reserve_hold(user, escrow, Amount(20_000), Currency::BTC).unwrap();
     let h_fail = ledger.reserve_hold(user, escrow, Amount(10_000), Currency::BTC).unwrap();
+    let h_wrong = ledger.reserve_hold(user, escrow, Amount(5_000), Currency::BTC).unwrap();
+    let h_noexp = ledger.reserve_hold(user, escrow, Amount(1_000), Currency::BTC).unwrap();
 
     let queue = SettlementQueue::new();
     queue.enqueue(SettlementJob::BtcHoldConfirmation {
@@ -171,8 +177,8 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
         required_confirmations: 3,
         attempts: 0,
         max_attempts: 2,
-        expected_address: None,
-        expected_amount_sats: None,
+        expected_address: Some("bc1qmerchant".into()),
+        expected_amount_sats: Some(20_000),
     });
     queue.enqueue(SettlementJob::BtcHoldConfirmation {
         hold_transfer_id: h_fail.id,
@@ -180,6 +186,26 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
         required_confirmations: 3,
         attempts: 0,
         max_attempts: 1,
+        expected_address: Some("bc1qmerchant".into()),
+        expected_amount_sats: Some(20_000),
+    });
+    // Confirmed, but pays someone else: must never release the hold.
+    queue.enqueue(SettlementJob::BtcHoldConfirmation {
+        hold_transfer_id: h_wrong.id,
+        txid: "wrong-dest-tx".into(),
+        required_confirmations: 3,
+        attempts: 0,
+        max_attempts: 2,
+        expected_address: Some("bc1qmerchant".into()),
+        expected_amount_sats: Some(20_000),
+    });
+    // Confirmed, but the job carries no expectation: fails closed.
+    queue.enqueue(SettlementJob::BtcHoldConfirmation {
+        hold_transfer_id: h_noexp.id,
+        txid: "confirmed-tx".into(),
+        required_confirmations: 3,
+        attempts: 0,
+        max_attempts: 2,
         expected_address: None,
         expected_amount_sats: None,
     });
@@ -187,9 +213,13 @@ async fn test_background_settlement_worker_commit_and_dead_letter() {
     let btc_client = BitcoindRpcClient::new(format!("http://{}/btc", addr), None, None);
     let committed = queue.process_tick(&ledger, Some(&btc_client), None).await.unwrap();
     assert_eq!(committed, 1);
-    assert_eq!(queue.dead_letter_len(), 1);
+    assert_eq!(queue.dead_letter_len(), 3);
     assert_eq!(ledger.get_transfer(h_ok.id).unwrap().status, TransferStatus::Committed);
-    assert_eq!(ledger.get_transfer(h_fail.id).unwrap().status, TransferStatus::Voided);
+    // A mempool/shallow tx exhausting its attempts is dead-lettered, NEVER voided: it may still
+    // confirm later, and voiding would hand the user the same coins twice.
+    assert_eq!(ledger.get_transfer(h_fail.id).unwrap().status, TransferStatus::Pending);
+    assert_eq!(ledger.get_transfer(h_wrong.id).unwrap().status, TransferStatus::Pending);
+    assert_eq!(ledger.get_transfer(h_noexp.id).unwrap().status, TransferStatus::Pending);
     assert!(ledger.verify_ledger_invariants());
 }
 
@@ -274,23 +304,29 @@ async fn test_evm_block_depth_and_rpc_error_never_auto_voids() {
                 AxumJson(json!({ "jsonrpc": "2.0", "id": body["id"], "result": "0x64", "error": null }))
             } else {
                 let hash = body["params"][0].as_str().unwrap_or("");
-                if hash == "0xshallow" {
-                    // blockNumber 0x64 == 100 -> depth = 1 (< 3 required), no confirmations field!
-                    AxumJson(json!({
-                        "jsonrpc": "2.0",
-                        "id": body["id"],
-                        "result": { "status": "0x1", "blockNumber": "0x64", "to": "0xmerchant" },
-                        "error": null
-                    }))
+                let rcpt_topic = if hash == "0xwrongrcpt" {
+                    format!("0x{}{}", "0".repeat(24), "33".repeat(20))
                 } else {
-                    // blockNumber 0x60 == 96 -> depth = 5 (>= 3 required)
-                    AxumJson(json!({
-                        "jsonrpc": "2.0",
-                        "id": body["id"],
-                        "result": { "status": "0x1", "blockNumber": "0x60", "to": "0xmerchant" },
-                        "error": null
-                    }))
-                }
+                    format!("0x{}{}", "0".repeat(24), "22".repeat(20))
+                };
+                let logs = json!([{
+                    "address": format!("0x{}", "11".repeat(20)),
+                    "topics": [
+                        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                        format!("0x{}", "0".repeat(64)),
+                        rcpt_topic
+                    ],
+                    "data": format!("0x{:064x}", 5000u64)
+                }]);
+                // The receipt has NO `confirmations` field (as on a real node): depth must come
+                // from eth_blockNumber - blockNumber + 1.
+                let block = if hash == "0xshallow" { "0x64" } else { "0x60" };
+                AxumJson(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": { "status": "0x1", "blockNumber": block, "logs": logs },
+                    "error": null
+                }))
             }
         }),
     );
@@ -310,6 +346,9 @@ async fn test_evm_block_depth_and_rpc_error_never_auto_voids() {
     let h_shallow = ledger.reserve_hold(user, escrow, Amount(1000), Currency::USDC).unwrap();
     let h_deep = ledger.reserve_hold(user, escrow, Amount(2000), Currency::USDC).unwrap();
     let h_rpc_err = ledger.reserve_hold(user, escrow, Amount(3000), Currency::USDC).unwrap();
+    let h_wrong_rcpt = ledger.reserve_hold(user, escrow, Amount(500), Currency::USDC).unwrap();
+    let token = format!("0x{}", "11".repeat(20));
+    let recipient = format!("0x{}", "22".repeat(20));
 
     let queue = SettlementQueue::new();
     queue.enqueue(SettlementJob::EvmHoldConfirmation {
@@ -318,7 +357,9 @@ async fn test_evm_block_depth_and_rpc_error_never_auto_voids() {
         required_confirmations: 3,
         attempts: 0,
         max_attempts: 1,
-        expected_to: Some("0xmerchant".into()),
+        expected_to: Some(token.clone()),
+        expected_recipient: Some(recipient.clone()),
+        expected_amount: Some(1000),
     });
     queue.enqueue(SettlementJob::EvmHoldConfirmation {
         hold_transfer_id: h_deep.id,
@@ -326,7 +367,20 @@ async fn test_evm_block_depth_and_rpc_error_never_auto_voids() {
         required_confirmations: 3,
         attempts: 0,
         max_attempts: 1,
-        expected_to: Some("0xmerchant".into()),
+        expected_to: Some(token.clone()),
+        expected_recipient: Some(recipient.clone()),
+        expected_amount: Some(2000),
+    });
+    // Deep and successful, but the Transfer log pays a different recipient: never commits.
+    queue.enqueue(SettlementJob::EvmHoldConfirmation {
+        hold_transfer_id: h_wrong_rcpt.id,
+        tx_hash: "0xwrongrcpt".into(),
+        required_confirmations: 3,
+        attempts: 0,
+        max_attempts: 1,
+        expected_to: Some(token.clone()),
+        expected_recipient: Some(recipient.clone()),
+        expected_amount: Some(500),
     });
     // RPC failure for BTC (no btc_client) must dead-letter WITHOUT voiding
     queue.enqueue(SettlementJob::BtcHoldConfirmation {
@@ -343,7 +397,8 @@ async fn test_evm_block_depth_and_rpc_error_never_auto_voids() {
         payswitch::adapters::transport::EvmJsonRpcClient::new(format!("http://{}/evm", addr));
     let committed = queue.process_tick(&ledger, None, Some(&evm_client)).await.unwrap();
     assert_eq!(committed, 1);
-    assert_eq!(queue.dead_letter_len(), 2);
+    assert_eq!(queue.dead_letter_len(), 3);
+    assert_eq!(ledger.get_transfer(h_wrong_rcpt.id).unwrap().status, TransferStatus::Pending);
     assert_eq!(ledger.get_transfer(h_deep.id).unwrap().status, TransferStatus::Committed);
     assert_eq!(ledger.get_transfer(h_shallow.id).unwrap().status, TransferStatus::Pending);
     assert_eq!(ledger.get_transfer(h_rpc_err.id).unwrap().status, TransferStatus::Pending);

@@ -102,6 +102,12 @@ pub struct LedgerSnapshot {
     pub idempotency: HashMap<String, IdemEntry>,
     pub merkle_tip: [u8; 32],
     pub total_inbound: u128,
+    /// Id shared with the `Checkpoint` marker at the start of the compacted WAL.
+    #[serde(default)]
+    pub checkpoint_id: Option<Uuid>,
+    /// Checkpoint id the WAL started with when this snapshot was taken.
+    #[serde(default)]
+    pub previous_checkpoint_id: Option<Uuid>,
 }
 
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -697,8 +703,14 @@ impl Ledger {
             .0
             .checked_add(hold.amount.0)
             .ok_or(PaySwitchError::Overflow)?;
-        if !st.accounts.contains_key(&hold.debit_account_id) {
-            return Err(PaySwitchError::AccountNotFound(hold.debit_account_id));
+        // Mirror every precondition of `do_commit` so it cannot fail after the journal write.
+        let hold_debit = st.active_account(hold.debit_account_id, hold.currency)?;
+        if hold_debit.settled_balance.0 < hold.amount.0 {
+            return Err(PaySwitchError::InsufficientFunds(
+                hold.debit_account_id,
+                hold.amount.0,
+                hold_debit.settled_balance.0,
+            ));
         }
 
         // 2. Validate fee transfer preconditions (accounting for the pending hold being settled)
@@ -725,20 +737,25 @@ impl Ledger {
                 .ok_or(PaySwitchError::Overflow)?;
         }
 
-        // 3. Journal commit first, then fee transfer (if > 0)
-        journal(
-            JournalSink { wal: wal.as_deref(), feed: feed.as_deref() },
-            &WalRecord::CommitHold {
-                transfer_id: hold_id,
-            },
-        )?;
-        let committed = st.do_commit(JournalSink::default(), hold_id)?;
-
+        // 3. Journal ONE record that covers both effects, then apply both under the same lock.
+        //    A failed journal write leaves memory untouched; a crash replays both or neither.
+        let sink = JournalSink {
+            wal: wal.as_deref(),
+            feed: feed.as_deref(),
+        };
         if fee_amount.0 > 0 {
+            // The fee leg chains after the commit's own audit entry.
+            let commit_hash = compute_entry_hash(
+                &st.latest_hash,
+                hold.id,
+                hold.debit_account_id,
+                hold.credit_account_id,
+                hold.amount,
+                hold.currency,
+            );
             let fee_id = Uuid::new_v4();
-            let prev = st.latest_hash;
             let entry_hash = compute_entry_hash(
-                &prev,
+                &commit_hash,
                 fee_id,
                 fee_source_id,
                 fee_account_id,
@@ -753,14 +770,22 @@ impl Ledger {
                 currency: fee_currency,
                 status: TransferStatus::Committed,
                 timestamp: Utc::now(),
-                previous_entry_hash: prev,
+                previous_entry_hash: commit_hash,
                 entry_hash,
             };
-            journal(JournalSink { wal: wal.as_deref(), feed: feed.as_deref() }, &WalRecord::Transfer(fee_tr.clone()))?;
+            journal(
+                sink,
+                &WalRecord::CommitHoldWithFee {
+                    transfer_id: hold_id,
+                    fee: fee_tr.clone(),
+                },
+            )?;
+            let committed = st.do_commit(JournalSink::default(), hold_id)?;
             st.apply_committed(&fee_tr);
+            Ok(committed)
+        } else {
+            st.do_commit(sink, hold_id)
         }
-
-        Ok(committed)
     }
 
     /// Re-applies one recovered WAL record without journaling it again.
@@ -797,6 +822,11 @@ impl Ledger {
             WalRecord::CommitHold { transfer_id } => st.do_commit(JournalSink::default(), transfer_id).map(|_| ()),
             WalRecord::VoidHold { transfer_id } => st.do_void(JournalSink::default(), transfer_id).map(|_| ()),
             WalRecord::SetAccountActive { id, active } => st.do_set_active(JournalSink::default(), id, active),
+            WalRecord::CommitHoldWithFee { transfer_id, fee } => {
+                st.do_commit(JournalSink::default(), transfer_id)?;
+                st.restore_transfer(fee, None)
+            }
+            WalRecord::Checkpoint { .. } => Ok(()),
         }
     }
 
@@ -1057,7 +1087,32 @@ impl Ledger {
             idempotency: st.idempotency.clone(),
             merkle_tip: st.latest_hash,
             total_inbound: st.total_inbound,
+            checkpoint_id: None,
+            previous_checkpoint_id: None,
         }
+    }
+
+    /// Takes a signed full snapshot and compacts the WAL behind it as one checkpoint.
+    ///
+    /// The ledger's state lock is held for the whole operation, so no mutation can slip between
+    /// the snapshot and the WAL compaction. Requires an attached WAL.
+    pub fn checkpoint(&self, signing_key: &[u8]) -> Result<std::path::PathBuf, PaySwitchError> {
+        let wal = self.wal.read().clone().ok_or_else(|| {
+            PaySwitchError::Internal("checkpoint requires an attached WAL".into())
+        })?;
+        let st = self.state.write();
+        let snapshot = LedgerSnapshot {
+            accounts: st.accounts.values().cloned().collect(),
+            transfers: st.transfers.values().cloned().collect(),
+            idempotency: st.idempotency.clone(),
+            merkle_tip: st.latest_hash,
+            total_inbound: st.total_inbound,
+            checkpoint_id: None,
+            previous_checkpoint_id: None,
+        };
+        let result = wal.checkpoint(snapshot, signing_key);
+        drop(st);
+        result
     }
 
     pub fn restore_snapshot(&self, accounts: Vec<Account>, merkle_tip: [u8; 32]) {

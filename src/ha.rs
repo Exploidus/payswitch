@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PaySwitchError;
 use crate::ledger::Ledger;
-use crate::wal::{replay_wal_records, WalRecord};
+use crate::wal::WalRecord;
 
 const MAX_FEED_ENTRIES: usize = 100_000;
 
@@ -46,6 +46,26 @@ impl ReplicationFeed {
         seq
     }
 
+    /// Like `fetch_since`, but fails if entries after `after_seq` were already evicted from the
+    /// bounded feed (a silent gap would make a replica diverge), and caps the batch at `limit`.
+    pub fn fetch_since_checked(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ReplicatedEntry>, PaySwitchError> {
+        let guard = self.entries.read();
+        if let Some(front) = guard.front() {
+            if front.seq > after_seq.saturating_add(1) {
+                return Err(PaySwitchError::Internal(format!(
+                    "replication gap: oldest retained seq is {}, requested after {}",
+                    front.seq, after_seq
+                )));
+            }
+        }
+        let idx = guard.partition_point(|e| e.seq <= after_seq);
+        Ok(guard.iter().skip(idx).take(limit).cloned().collect())
+    }
+
     pub fn fetch_since(&self, after_seq: u64) -> Vec<ReplicatedEntry> {
         let guard = self.entries.read();
         let idx = guard.partition_point(|e| e.seq <= after_seq);
@@ -73,17 +93,25 @@ impl ReplicaLedger {
         }
     }
 
+    /// Applies every record after `last_seq`, in order. Progress is recorded per record, so a
+    /// failure never re-applies records that already succeeded; a gap in the feed is an error.
     pub fn sync_from_feed(&self, feed: &ReplicationFeed) -> Result<usize, PaySwitchError> {
         let mut seq_guard = self.last_applied_seq.write();
-        let delta = feed.fetch_since(*seq_guard);
-        let count = delta.len();
-        if count == 0 {
-            return Ok(0);
+        let delta = feed.fetch_since_checked(*seq_guard, usize::MAX)?;
+        let mut applied = 0usize;
+        for entry in delta {
+            if entry.seq != *seq_guard + 1 {
+                return Err(PaySwitchError::Internal(format!(
+                    "replication gap: expected seq {}, got {}",
+                    *seq_guard + 1,
+                    entry.seq
+                )));
+            }
+            self.ledger.apply_wal_record(entry.record)?;
+            *seq_guard = entry.seq;
+            applied += 1;
         }
-        let records: Vec<WalRecord> = delta.iter().map(|e| e.record.clone()).collect();
-        replay_wal_records(&self.ledger, &records)?;
-        *seq_guard = delta.last().map(|e| e.seq).unwrap_or(*seq_guard);
-        Ok(count)
+        Ok(applied)
     }
 
     pub fn last_seq(&self) -> u64 {

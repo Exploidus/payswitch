@@ -60,12 +60,24 @@ pub enum WalRecord {
         id: Uuid,
         active: bool,
     },
+    /// A hold commit and its platform-fee transfer, journaled as ONE record so a crash or a
+    /// failed write can never commit the hold without the fee (or the reverse).
+    CommitHoldWithFee {
+        transfer_id: Uuid,
+        fee: Transfer,
+    },
+    /// Marks the start of a WAL that was compacted right after the snapshot with the same id.
+    Checkpoint {
+        id: Uuid,
+    },
 }
 
 struct Inner {
     file: File,
     /// Length in bytes of the valid log; used to roll back a failed append.
     len: u64,
+    /// Id of the checkpoint marker this WAL file starts with (if it was compacted by `checkpoint`).
+    checkpoint_id: Option<Uuid>,
 }
 
 /// Durable, crash-consistent Write-Ahead Log backed by an append-only binary file.
@@ -89,6 +101,30 @@ fn frame_crc(len_bytes: &[u8], payload: &[u8]) -> u32 {
     h.update(len_bytes);
     h.update(payload);
     h.finalize()
+}
+
+fn encode_frame(record: &WalRecord) -> Result<Vec<u8>, PaySwitchError> {
+    let payload = serde_json::to_vec(record)
+        .map_err(|e| PaySwitchError::Internal(format!("Serialization error: {}", e)))?;
+    if payload.len() > MAX_RECORD_LEN {
+        return Err(PaySwitchError::Internal("WAL record too large".into()));
+    }
+    let len_bytes = (payload.len() as u32).to_be_bytes();
+    let checksum = frame_crc(&len_bytes, &payload);
+    // Single contiguous buffer so a crash can only leave a torn tail, never an interleaved frame.
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&len_bytes);
+    frame.extend_from_slice(&checksum.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 }
 
 fn write_header(file: &mut File) -> Result<(), PaySwitchError> {
@@ -154,26 +190,17 @@ impl WriteAheadLog {
 
         Ok(Self {
             path: path_buf,
-            inner: Mutex::new(Inner { file, len }),
+            inner: Mutex::new(Inner {
+                file,
+                len,
+                checkpoint_id: None,
+            }),
         })
     }
 
     /// Appends a record and forces it to stable storage (`fdatasync`) before returning.
     pub fn append(&self, record: &WalRecord) -> Result<(), PaySwitchError> {
-        let payload = serde_json::to_vec(record)
-            .map_err(|e| PaySwitchError::Internal(format!("Serialization error: {}", e)))?;
-        if payload.len() > MAX_RECORD_LEN {
-            return Err(PaySwitchError::Internal("WAL record too large".into()));
-        }
-
-        let len_bytes = (payload.len() as u32).to_be_bytes();
-        let checksum = frame_crc(&len_bytes, &payload);
-
-        // Single contiguous write so a crash can only leave a torn tail, never an interleaved frame.
-        let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-        frame.extend_from_slice(&len_bytes);
-        frame.extend_from_slice(&checksum.to_be_bytes());
-        frame.extend_from_slice(&payload);
+        let frame = encode_frame(record)?;
 
         let mut inner = self.inner.lock();
         let pos = inner.len;
@@ -381,7 +408,73 @@ impl WriteAheadLog {
             .map_err(|e| io_err("Failed to reopen compacted WAL", e))?;
         inner.file = file;
         inner.len = HEADER_LEN as u64;
+        inner.checkpoint_id = None;
+        sync_parent_dir(&self.path);
         Ok(())
+    }
+
+    /// Id of the checkpoint marker this WAL currently starts with, if any.
+    pub fn checkpoint_id(&self) -> Option<Uuid> {
+        self.inner.lock().checkpoint_id
+    }
+
+    fn set_checkpoint_id(&self, id: Option<Uuid>) {
+        self.inner.lock().checkpoint_id = id;
+    }
+
+    /// Atomically replaces the WAL with a fresh file that contains only the header and a
+    /// `Checkpoint { id }` marker (`tmp` + `fsync` + `rename` + directory `fsync`).
+    pub fn compact_with_checkpoint(&self, id: Uuid) -> Result<(), PaySwitchError> {
+        let frame = encode_frame(&WalRecord::Checkpoint { id })?;
+        let mut inner = self.inner.lock();
+        let tmp_path = self.path.with_extension("wal.compact.tmp");
+        {
+            let mut tmp_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| io_err("Failed to create temp WAL for compaction", e))?;
+            write_header(&mut tmp_file)?;
+            tmp_file
+                .write_all(&frame)
+                .map_err(|e| io_err("Failed to write checkpoint marker", e))?;
+            tmp_file
+                .sync_data()
+                .map_err(|e| io_err("Failed to sync compacted WAL", e))?;
+        }
+        std::fs::rename(&tmp_path, &self.path)
+            .map_err(|e| io_err("Failed to atomically replace WAL during compaction", e))?;
+        sync_parent_dir(&self.path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| io_err("Failed to reopen compacted WAL", e))?;
+        inner.file = file;
+        inner.len = (HEADER_LEN + frame.len()) as u64;
+        inner.checkpoint_id = Some(id);
+        Ok(())
+    }
+
+    /// Writes a full signed snapshot and compacts the WAL behind it as one checkpoint.
+    ///
+    /// The caller MUST hold the ledger quiescent (the ledger's `checkpoint` does, by keeping its
+    /// state lock) so the snapshot covers exactly the records currently in this WAL. The snapshot
+    /// carries a fresh checkpoint id and the id of the previous one, which lets boot tell the
+    /// crash window "snapshot written, WAL not yet compacted" apart from a stale snapshot.
+    pub fn checkpoint(
+        &self,
+        mut snapshot: crate::ledger::LedgerSnapshot,
+        signing_key: &[u8],
+    ) -> Result<PathBuf, PaySwitchError> {
+        let id = Uuid::new_v4();
+        snapshot.previous_checkpoint_id = self.checkpoint_id();
+        snapshot.checkpoint_id = Some(id);
+        let path = self.write_full_snapshot(snapshot, signing_key)?;
+        self.compact_with_checkpoint(id)?;
+        Ok(path)
     }
 }
 
@@ -411,25 +504,94 @@ pub fn replay_wal_records(
     Ok(())
 }
 
-/// Boots a `Ledger` from any verified signed snapshot followed by remaining WAL records.
-/// Fails closed if an existing snapshot is corrupt/forged or if any WAL record fails replay.
+fn boot_core(
+    wal_path: &Path,
+    snapshot_key: &[u8],
+) -> Result<(crate::ledger::Ledger, WriteAheadLog), PaySwitchError> {
+    let wal = WriteAheadLog::open(wal_path)?;
+    let ledger = crate::ledger::Ledger::new();
+    let snap_path = wal_path.with_extension("snapshot.json");
+    let mut snapshot_ids: Option<(Uuid, Option<Uuid>)> = None;
+    if snap_path.exists() {
+        let snap = wal.load_signed_snapshot(snapshot_key)?;
+        match snap.full_snapshot {
+            Some(full) => {
+                if let Some(id) = full.checkpoint_id {
+                    snapshot_ids = Some((id, full.previous_checkpoint_id));
+                }
+                ledger.restore_full_snapshot(full);
+            }
+            None => ledger.restore_snapshot(snap.accounts, snap.merkle_tip),
+        }
+    }
+    let records = wal.recover()?;
+    let first_marker = match records.first() {
+        Some(WalRecord::Checkpoint { id }) => Some(*id),
+        _ => None,
+    };
+    let to_replay: &[WalRecord] = match snapshot_ids {
+        None => {
+            if first_marker.is_some() {
+                return Err(PaySwitchError::Internal(
+                    "WAL was compacted at a checkpoint but no matching full snapshot was found; \
+                     refusing to boot with partial state"
+                        .into(),
+                ));
+            }
+            &records
+        }
+        Some((id, prev)) => match records.first() {
+            None => &records[..0],
+            Some(WalRecord::Checkpoint { id: wid }) if *wid == id => {
+                wal.set_checkpoint_id(Some(id));
+                &records[1..]
+            }
+            Some(WalRecord::Checkpoint { id: wid }) if Some(*wid) == prev => {
+                // Crash after the snapshot was written but before the WAL was compacted:
+                // every record in this WAL is already inside the snapshot.
+                wal.compact_with_checkpoint(id)?;
+                &records[..0]
+            }
+            Some(WalRecord::Checkpoint { .. }) => {
+                return Err(PaySwitchError::Internal(
+                    "snapshot and WAL belong to different checkpoints (stale or mismatched snapshot)"
+                        .into(),
+                ));
+            }
+            Some(_) if prev.is_none() => {
+                wal.compact_with_checkpoint(id)?;
+                &records[..0]
+            }
+            Some(_) => {
+                return Err(PaySwitchError::Internal(
+                    "WAL is missing the checkpoint marker its snapshot expects".into(),
+                ));
+            }
+        },
+    };
+    replay_wal_records(&ledger, to_replay)?;
+    Ok((ledger, wal))
+}
+
+/// Boots a `Ledger` from any verified signed snapshot followed by the WAL records written after it.
+/// Fails closed if an existing snapshot is corrupt/forged, mismatched with the WAL, or any record
+/// fails replay. The returned ledger is NOT attached to the WAL (callers decide); use
+/// [`boot_durable_ledger`] for a ledger that journals new writes.
 pub fn boot_ledger_from_wal<P: AsRef<Path>>(
     wal_path: P,
     snapshot_key: &[u8],
 ) -> Result<(crate::ledger::Ledger, WriteAheadLog), PaySwitchError> {
-    let wal_path_ref = wal_path.as_ref();
-    let wal = WriteAheadLog::open(wal_path_ref)?;
-    let ledger = crate::ledger::Ledger::new();
-    let snap_path = wal_path_ref.with_extension("snapshot.json");
-    if snap_path.exists() {
-        let snap = wal.load_signed_snapshot(snapshot_key)?;
-        if let Some(full) = snap.full_snapshot {
-            ledger.restore_full_snapshot(full);
-        } else {
-            ledger.restore_snapshot(snap.accounts, snap.merkle_tip);
-        }
-    }
-    let records = wal.recover()?;
-    replay_wal_records(&ledger, &records)?;
+    boot_core(wal_path.as_ref(), snapshot_key)
+}
+
+/// Like [`boot_ledger_from_wal`], but attaches the WAL so every later mutation is journaled
+/// (write-ahead) and checkpoints can be taken with `Ledger::checkpoint`.
+pub fn boot_durable_ledger<P: AsRef<Path>>(
+    wal_path: P,
+    snapshot_key: &[u8],
+) -> Result<(crate::ledger::Ledger, std::sync::Arc<WriteAheadLog>), PaySwitchError> {
+    let (ledger, wal) = boot_core(wal_path.as_ref(), snapshot_key)?;
+    let wal = std::sync::Arc::new(wal);
+    ledger.attach_wal(wal.clone());
     Ok((ledger, wal))
 }

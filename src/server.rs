@@ -36,6 +36,7 @@ use crate::ha::{ReplicatedEntry, ReplicationFeed};
 use crate::ledger::{AccountType, Amount, Ledger, Transfer};
 use crate::metrics::{generate_reconciliation_report, MetricsRegistry, ReconciliationReport};
 use crate::router::{CrossBorderRoute, PaymentRouter, PendingFxSettlement};
+use crate::worker::{SettlementJob, SettlementQueue};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,13 @@ use std::time::{Duration, Instant};
 const BTC_REQUIRED_CONFIRMATIONS: u32 = 3;
 /// Confirmations required for stablecoin deposits.
 const STABLECOIN_MIN_CONFIRMATIONS: u32 = 12;
+/// Upper bound for server-side pending FX / BTC payout records, so they cannot grow unbounded.
+const MAX_PENDING_RECORDS: usize = 100_000;
+/// Worker polls every 10s, so this is roughly one hour of confirmation attempts.
+const BTC_CONFIRM_MAX_ATTEMPTS: u32 = 360;
+/// Default (and maximum) page size of the replication feed endpoint.
+const REPLICATION_DEFAULT_LIMIT: usize = 1_000;
+const REPLICATION_MAX_LIMIT: usize = 10_000;
 /// Cache TTL for `/api/v1/reconciliation/report` to prevent full-ledger scan DoS.
 const RECONCILIATION_CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -68,6 +76,21 @@ pub struct AppState {
     pub pending_fx: Mutex<HashMap<Uuid, PendingFxSettlement>>,
     /// Short-lived cache for reconciliation reports.
     reconciliation_cache: Mutex<Option<(Instant, ReconciliationReport)>>,
+    /// Durable queue the settlement worker drains. `None` disables on-chain confirmation intake.
+    pub settlement_queue: Option<Arc<SettlementQueue>>,
+    /// What each pending BTC payout hold must pay, recorded server-side at payout time so a
+    /// confirmation can never choose its own destination or amount.
+    pub btc_payout_expectations: Mutex<HashMap<Uuid, BtcPayoutExpectation>>,
+    /// When set, FX capture always collects the platform fee into this account.
+    pub platform_fee_account: Option<Uuid>,
+}
+
+/// Destination and minimum amount a BTC payout transaction must satisfy.
+#[derive(Debug, Clone)]
+pub struct BtcPayoutExpectation {
+    pub address: String,
+    pub amount_sats: u64,
+    pub required_confirmations: u32,
 }
 
 impl AppState {
@@ -84,7 +107,20 @@ impl AppState {
             replication_feed,
             pending_fx: Mutex::new(HashMap::new()),
             reconciliation_cache: Mutex::new(None),
+            settlement_queue: None,
+            btc_payout_expectations: Mutex::new(HashMap::new()),
+            platform_fee_account: None,
         }
+    }
+
+    pub fn with_settlement_queue(mut self, queue: Arc<SettlementQueue>) -> Self {
+        self.settlement_queue = Some(queue);
+        self
+    }
+
+    pub fn with_platform_fee_account(mut self, account: Uuid) -> Self {
+        self.platform_fee_account = Some(account);
+        self
     }
 
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
@@ -385,6 +421,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(reconciliation_report_handler),
         )
         .route("/api/v1/replication/feed", get(replication_feed_handler))
+        .route("/api/v1/settlements/btc/confirm", post(btc_confirm_handler))
+        .route("/metrics", get(prometheus_metrics_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
@@ -392,7 +430,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/health", get(health_handler))
-        .route("/metrics", get(prometheus_metrics_handler))
         .merge(api)
         .with_state(state)
 }
@@ -602,6 +639,19 @@ async fn btc_payout_handler(
     ) {
         Ok(transfer) => {
             state.metrics.btc_payouts_total.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut map = state.btc_payout_expectations.lock();
+                if map.len() < MAX_PENDING_RECORDS {
+                    map.insert(
+                        transfer.id,
+                        BtcPayoutExpectation {
+                            address: req.destination_address.clone(),
+                            amount_sats: plan.target_sats,
+                            required_confirmations: BTC_REQUIRED_CONFIRMATIONS,
+                        },
+                    );
+                }
+            }
             ok(
                 StatusCode::CREATED,
                 BtcPayoutResponse {
@@ -905,6 +955,12 @@ async fn fx_reserve_handler(
     if let Err(e) = route.validate() {
         return fail(e);
     }
+    if state.pending_fx.lock().len() >= MAX_PENDING_RECORDS {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many pending FX settlements; capture or reverse some first",
+        );
+    }
     if let Err(resp) = screen(
         &state,
         req.merchant_account_id,
@@ -957,8 +1013,19 @@ async fn fx_capture_handler(
             )
         }
     };
+    // The fee destination is server policy: a caller may not redirect the platform fee.
+    let fee_account = match (state.platform_fee_account, req.platform_fee_id) {
+        (Some(configured), Some(requested)) if configured != requested => {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "platform_fee_id does not match the configured platform fee account",
+            )
+        }
+        (Some(configured), _) => Some(configured),
+        (None, requested) => requested,
+    };
     let router = PaymentRouter::new(&state.ledger);
-    match router.capture_cross_border_settlement(&pending, req.platform_fee_id) {
+    match router.capture_cross_border_settlement(&pending, fee_account) {
         Ok(transfer) => {
             state.pending_fx.lock().remove(&hold_id);
             state.metrics.fx_settlements_total.fetch_add(1, Ordering::Relaxed);
@@ -987,20 +1054,90 @@ async fn fx_reverse_handler(
 pub struct ReplicationFeedQuery {
     #[serde(default)]
     pub after_seq: u64,
+    pub limit: Option<usize>,
 }
 
+/// Streams WAL records to a standby replica. The records contain every account id, amount and
+/// idempotency key, so the protected router restricts this route to the Admin role, and each
+/// response is paged (`limit`, default 1000, max 10000).
 async fn replication_feed_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReplicationFeedQuery>,
-) -> Json<ApiResponse<Vec<ReplicatedEntry>>> {
-    Json(ApiResponse::ok(state.replication_feed.fetch_since(q.after_seq)))
+) -> ApiResult<Vec<ReplicatedEntry>> {
+    let limit = q
+        .limit
+        .unwrap_or(REPLICATION_DEFAULT_LIMIT)
+        .clamp(1, REPLICATION_MAX_LIMIT);
+    match state.replication_feed.fetch_since_checked(q.after_seq, limit) {
+        Ok(entries) => ok(StatusCode::OK, entries),
+        // The replica fell behind the retained window and must re-bootstrap from a snapshot.
+        Err(e) => failure(StatusCode::GONE, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BtcConfirmRequest {
+    pub hold_transfer_id: Uuid,
+    pub txid: String,
+}
+
+#[derive(Serialize)]
+pub struct BtcConfirmResponse {
+    pub hold_transfer_id: Uuid,
+    pub queued: bool,
+}
+
+/// Hands a broadcast BTC payout transaction to the settlement worker. The expected destination and
+/// amount come from the server-side record made at payout time, never from this request.
+async fn btc_confirm_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BtcConfirmRequest>,
+) -> ApiResult<BtcConfirmResponse> {
+    let Some(queue) = state.settlement_queue.clone() else {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "settlement queue is not configured on this node",
+        );
+    };
+    if req.txid.len() != 64 || !req.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return failure(StatusCode::BAD_REQUEST, "txid must be 64 hex characters");
+    }
+    let expectation = match state.btc_payout_expectations.lock().get(&req.hold_transfer_id) {
+        Some(e) => e.clone(),
+        None => {
+            return failure(
+                StatusCode::NOT_FOUND,
+                "no pending BTC payout recorded for this hold",
+            )
+        }
+    };
+    let job = SettlementJob::BtcHoldConfirmation {
+        hold_transfer_id: req.hold_transfer_id,
+        txid: req.txid.to_ascii_lowercase(),
+        required_confirmations: expectation.required_confirmations,
+        attempts: 0,
+        max_attempts: BTC_CONFIRM_MAX_ATTEMPTS,
+        expected_address: Some(expectation.address),
+        expected_amount_sats: Some(expectation.amount_sats),
+    };
+    // Durable first: the job is on disk before the worker can see it.
+    if let Err(e) = queue.try_enqueue(job) {
+        return fail(e);
+    }
+    state
+        .btc_payout_expectations
+        .lock()
+        .remove(&req.hold_transfer_id);
+    ok(
+        StatusCode::ACCEPTED,
+        BtcConfirmResponse {
+            hold_transfer_id: req.hold_transfer_id,
+            queued: true,
+        },
+    )
 }
 
 async fn reconciliation_report_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state
-        .metrics
-        .reconciliation_runs_total
-        .fetch_add(1, Ordering::Relaxed);
     {
         let cache = state.reconciliation_cache.lock();
         if let Some((at, ref report)) = *cache {
@@ -1010,6 +1147,10 @@ async fn reconciliation_report_handler(State(state): State<Arc<AppState>>) -> im
         }
     }
     let report = generate_reconciliation_report(&state.ledger);
+    state
+        .metrics
+        .reconciliation_runs_total
+        .fetch_add(1, Ordering::Relaxed);
     *state.reconciliation_cache.lock() = Some((Instant::now(), report.clone()));
     (StatusCode::OK, Json(ApiResponse::ok(report)))
 }
@@ -1072,14 +1213,17 @@ async fn auth_rate_limit_middleware(
         return Ok(next.run(req).await);
     }
 
-    let required_role = if req.method() == Method::GET {
+    let required_role = if path.starts_with("/api/v1/replication/") {
+        // Replication exposes the full WAL; it is not an ordinary read-only endpoint.
+        ApiRole::Admin
+    } else if req.method() == Method::GET {
         ApiRole::Auditor
     } else {
         ApiRole::Operator
     };
     let method = req.method().as_str().to_string();
     let (parts, body) = req.into_parts();
-    let bytes = to_bytes(body, 2 * 1024 * 1024)
+    let bytes = to_bytes(body, 1024 * 1024)
         .await
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
 

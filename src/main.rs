@@ -6,6 +6,7 @@ use payswitch::adapters::instant_mfs::InstantRail;
 use payswitch::adapters::transport::{BitcoindRpcClient, EvmJsonRpcClient};
 use payswitch::auth::{ApiRole, AuthRegistry, RateLimiter};
 use payswitch::server::create_protected_router;
+use payswitch::wal::boot_durable_ledger;
 use payswitch::worker::SettlementQueue;
 use payswitch::{
     create_router, AccountType, Amount, AppState, ComplianceEngine, CompliancePolicy, Currency,
@@ -55,43 +56,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("CARGO_PKG_VERSION")
     );
 
-    let ledger = Arc::new(Ledger::new());
+    // Optional signed-snapshot support. With a snapshot key the node boots from the newest signed
+    // snapshot plus the WAL written after it (and can compact the WAL with periodic checkpoints).
+    // Without one, a compacted WAL would silently lose state, so an existing snapshot is refused.
+    let snapshot_key = std::env::var("PAYSWITCH_SNAPSHOT_KEY")
+        .ok()
+        .filter(|k| !k.is_empty());
+    if let Some(ref key) = snapshot_key {
+        if key.len() < MIN_API_KEY_LEN {
+            return Err(format!(
+                "PAYSWITCH_SNAPSHOT_KEY must be at least {} characters",
+                MIN_API_KEY_LEN
+            )
+            .into());
+        }
+    }
+    let wal_path_for_snapshot =
+        std::env::var("PAYSWITCH_WAL_PATH").unwrap_or_else(|_| "payswitch.wal".to_string());
+    if snapshot_key.is_none()
+        && std::path::Path::new(&wal_path_for_snapshot)
+            .with_extension("snapshot.json")
+            .exists()
+    {
+        return Err(
+            "a signed snapshot exists next to the WAL but PAYSWITCH_SNAPSHOT_KEY is not set; \
+             refusing to boot with partial state"
+                .into(),
+        );
+    }
+
+    let ledger = match snapshot_key.as_deref() {
+        Some(key) => {
+            let (l, _wal) = boot_durable_ledger(&wal_path_for_snapshot, key.as_bytes())
+                .map_err(|e| format!("snapshot/WAL boot failed: {}", e))?;
+            info!(
+                "Ledger restored from signed snapshot + WAL at '{}'.",
+                wal_path_for_snapshot
+            );
+            Arc::new(l)
+        }
+        None => Arc::new(Ledger::new()),
+    };
 
     // 1. Durable Write-Ahead Log: replay first, then attach so replayed records are not re-journaled.
     //    A financial node must not silently run without durability, so failure to open the WAL or to
     //    replay it aborts startup unless in-memory mode is explicitly requested.
     let wal_path =
         std::env::var("PAYSWITCH_WAL_PATH").unwrap_or_else(|_| "payswitch.wal".to_string());
-    match WriteAheadLog::open(&wal_path) {
-        Ok(w) => {
-            info!("WAL storage initialized at '{}'", wal_path);
-            let records = w.recover()?;
-            if !records.is_empty() {
-                info!(
-                    "Replaying {} WAL records to reconstruct state...",
-                    records.len()
-                );
-                for (index, record) in records.into_iter().enumerate() {
-                    ledger
-                        .apply_wal_record(record)
-                        .map_err(|e| format!("WAL replay failed at record #{}: {}", index, e))?;
+    if snapshot_key.is_none() {
+        match WriteAheadLog::open(&wal_path) {
+            Ok(w) => {
+                info!("WAL storage initialized at '{}'", wal_path);
+                let records = w.recover()?;
+                if !records.is_empty() {
+                    info!(
+                        "Replaying {} WAL records to reconstruct state...",
+                        records.len()
+                    );
+                    for (index, record) in records.into_iter().enumerate() {
+                        ledger.apply_wal_record(record).map_err(|e| {
+                            format!("WAL replay failed at record #{}: {}", index, e)
+                        })?;
+                    }
+                    info!("WAL replay completed successfully.");
                 }
-                info!("WAL replay completed successfully.");
+                ledger.attach_wal(Arc::new(w));
             }
-            ledger.attach_wal(Arc::new(w));
-        }
-        Err(e) if env_flag("PAYSWITCH_ALLOW_IN_MEMORY") => {
-            warn!(
+            Err(e) if env_flag("PAYSWITCH_ALLOW_IN_MEMORY") => {
+                warn!(
                 "Failed to initialize WAL ({}); running IN-MEMORY ONLY, all state is lost on exit",
                 e
             );
-        }
-        Err(e) => {
-            return Err(format!(
+            }
+            Err(e) => {
+                return Err(format!(
                 "cannot open WAL at '{}': {} (set PAYSWITCH_ALLOW_IN_MEMORY=1 to run without durability)",
                 wal_path, e
             )
             .into());
+            }
         }
     }
 
@@ -204,10 +247,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Ok(raw) = std::env::var("PAYSWITCH_FEE_ACCOUNT_ID") {
+        if !raw.is_empty() {
+            let id = Uuid::parse_str(&raw)
+                .map_err(|e| format!("invalid PAYSWITCH_FEE_ACCOUNT_ID: {}", e))?;
+            state = state.with_platform_fee_account(id);
+        }
+    }
+
     let worker_ledger = state.ledger.clone();
     let queue_path = std::env::var("PAYSWITCH_QUEUE_PATH")
         .unwrap_or_else(|_| "payswitch.queue.json".to_string());
     let settlement_queue = Arc::new(SettlementQueue::open(&queue_path)?);
+    state = state.with_settlement_queue(settlement_queue.clone());
+
+    if let (Some(key), Ok(raw)) = (
+        snapshot_key.clone(),
+        std::env::var("PAYSWITCH_CHECKPOINT_INTERVAL_SECS"),
+    ) {
+        let secs: u64 = raw
+            .parse()
+            .map_err(|e| format!("invalid PAYSWITCH_CHECKPOINT_INTERVAL_SECS: {}", e))?;
+        if secs > 0 {
+            let ckpt_ledger = state.ledger.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(secs));
+                interval.tick().await; // the first tick fires immediately; skip it
+                loop {
+                    interval.tick().await;
+                    let l = ckpt_ledger.clone();
+                    let k = key.clone();
+                    match tokio::task::spawn_blocking(move || l.checkpoint(k.as_bytes())).await {
+                        Ok(Ok(path)) => info!("Checkpoint written to '{}'.", path.display()),
+                        Ok(Err(e)) => warn!("Checkpoint failed: {}", e),
+                        Err(e) => warn!("Checkpoint task panicked: {}", e),
+                    }
+                }
+            });
+            info!("Periodic checkpoints every {}s.", secs);
+        }
+    }
     let btc_rpc = std::env::var("PAYSWITCH_BITCOIND_RPC")
         .ok()
         .filter(|s| !s.is_empty())
@@ -236,7 +315,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
-        info!("Durable settlement worker active (queue: '{}').", queue_path);
+        info!(
+            "Durable settlement worker active (queue: '{}').",
+            queue_path
+        );
     }
 
     let state = Arc::new(state);

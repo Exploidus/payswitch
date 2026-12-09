@@ -111,6 +111,17 @@ impl DomesticSettlementInstruction {
     }
 }
 
+/// Largest number of entries accepted in one BEFTN batch.
+const BEFTN_MAX_ENTRIES: usize = 100_000;
+
+fn beftn_token_ok(value: &str, max_len: usize, allow_space: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || (allow_space && b == b' '))
+}
+
 /// BEFTN (Bangladesh Electronic Funds Transfer Network) batch clearing entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BeftnEntry {
@@ -119,6 +130,36 @@ pub struct BeftnEntry {
     pub receiving_account: String,
     pub receiver_name: String,
     pub amount_paisa: u128,
+}
+
+impl BeftnEntry {
+    /// Validates every field. The payload is pipe-delimited and line-oriented, so a `|` or a
+    /// control character in any field would let a caller forge extra entries or change totals.
+    pub fn validate(&self) -> Result<(), PaySwitchError> {
+        let bad = |msg: &str| Err(PaySwitchError::InvalidRailRequest(msg.into()));
+        if !beftn_token_ok(&self.trace_number, 35, false) {
+            return bad("BEFTN trace_number must be 1..=35 chars of [A-Za-z0-9-_]");
+        }
+        if self.receiving_routing.len() != 9 || !self.receiving_routing.bytes().all(|b| b.is_ascii_digit())
+        {
+            return bad("BEFTN receiving routing number must be 9 digits");
+        }
+        if !beftn_token_ok(&self.receiving_account, 34, false) {
+            return bad("BEFTN receiving_account must be 1..=34 chars of [A-Za-z0-9-_]");
+        }
+        let name = self.receiver_name.as_str();
+        if name.trim().is_empty()
+            || name.trim() != name
+            || name.chars().count() > 35
+            || name.chars().any(|c| c.is_control() || c == '|')
+        {
+            return bad("BEFTN receiver_name must be 1..=35 printable chars without '|'");
+        }
+        if self.amount_paisa == 0 {
+            return bad("BEFTN entry requires a positive amount");
+        }
+        Ok(())
+    }
 }
 
 /// BEFTN clearing batch builder for Bangladesh Bank bulk EFT settlement.
@@ -135,32 +176,73 @@ impl BeftnBatch {
         originating_routing: impl Into<String>,
     ) -> Result<Self, PaySwitchError> {
         let orig = originating_routing.into();
+        let batch_id = batch_id.into();
         if orig.len() != 9 || !orig.bytes().all(|b| b.is_ascii_digit()) {
             return Err(PaySwitchError::InvalidRailRequest(
                 "BEFTN originating routing number must be 9 digits".into(),
             ));
         }
+        if !beftn_token_ok(&batch_id, 35, false) {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN batch_id must be 1..=35 chars of [A-Za-z0-9-_]".into(),
+            ));
+        }
         Ok(Self {
-            batch_id: batch_id.into(),
+            batch_id,
             originating_routing: orig,
             entries: Vec::new(),
         })
     }
 
     pub fn add_entry(&mut self, entry: BeftnEntry) -> Result<(), PaySwitchError> {
-        if entry.receiving_routing.len() != 9
-            || !entry.receiving_routing.bytes().all(|b| b.is_ascii_digit())
-        {
+        entry.validate()?;
+        if self.entries.len() >= BEFTN_MAX_ENTRIES {
             return Err(PaySwitchError::InvalidRailRequest(
-                "BEFTN receiving routing number must be 9 digits".into(),
+                "BEFTN batch is full".into(),
             ));
         }
-        if entry.receiving_account.trim().is_empty() || entry.amount_paisa == 0 {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.trace_number == entry.trace_number)
+        {
             return Err(PaySwitchError::InvalidRailRequest(
-                "BEFTN entry requires non-empty account and positive amount".into(),
+                "duplicate BEFTN trace_number in batch".into(),
             ));
         }
         self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Re-validates the whole batch. Needed because the fields are public and the type is
+    /// `Deserialize`, so a batch can be built without going through `new`/`add_entry`.
+    pub fn validate(&self) -> Result<(), PaySwitchError> {
+        if self.originating_routing.len() != 9
+            || !self.originating_routing.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN originating routing number must be 9 digits".into(),
+            ));
+        }
+        if !beftn_token_ok(&self.batch_id, 35, false) {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN batch_id must be 1..=35 chars of [A-Za-z0-9-_]".into(),
+            ));
+        }
+        if self.entries.is_empty() || self.entries.len() > BEFTN_MAX_ENTRIES {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "BEFTN batch must contain between 1 and 100000 entries".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for e in &self.entries {
+            e.validate()?;
+            if !seen.insert(e.trace_number.as_str()) {
+                return Err(PaySwitchError::InvalidRailRequest(
+                    "duplicate BEFTN trace_number in batch".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -173,6 +255,7 @@ impl BeftnBatch {
 
     /// Formats a deterministic pipe-delimited BEFTN clearing batch payload with header and trailer.
     pub fn to_clearing_payload(&self) -> Result<String, PaySwitchError> {
+        self.validate()?;
         let total = self.total_amount_paisa()?;
         let mut lines = Vec::with_capacity(self.entries.len() + 2);
         lines.push(format!("HDR|BEFTN|{}|{}", self.batch_id, self.originating_routing));
