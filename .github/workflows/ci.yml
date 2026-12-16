@@ -88,10 +88,10 @@ jobs:
           tool: cargo-fuzz
 
       - name: Fuzz ISO 8583 Parser (15s)
-        run: cargo fuzz run fuzz_iso8583 -- -max_total_time=15
+        run: cargo fuzz run fuzz_iso8583 --target x86_64-unknown-linux-gnu -- -max_total_time=15
 
       - name: Fuzz WAL Recovery (15s)
-        run: cargo fuzz run fuzz_wal_boot -- -max_total_time=15
+        run: cargo fuzz run fuzz_wal_boot --target x86_64-unknown-linux-gnu -- -max_total_time=15
 
       - name: Fuzz Instant MFS Webhook (15s)
-        run: cargo fuzz run fuzz_webhook -- -max_total_time=15
+        run: cargo fuzz run fuzz_webhook --target x86_64-unknown-linux-gnu -- -max_total_time=15
