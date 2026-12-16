@@ -222,11 +222,12 @@ impl EvmJsonRpcClient {
                 err
             )));
         }
-        let hex = body["result"]
-            .as_str()
-            .ok_or_else(|| PaySwitchError::InvalidRailRequest("missing eth_blockNumber result".into()))?;
-        u64::from_str_radix(hex.trim_start_matches("0x"), 16)
-            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("invalid blockNumber hex: {}", e)))
+        let hex = body["result"].as_str().ok_or_else(|| {
+            PaySwitchError::InvalidRailRequest("missing eth_blockNumber result".into())
+        })?;
+        u64::from_str_radix(hex.trim_start_matches("0x"), 16).map_err(|e| {
+            PaySwitchError::InvalidRailRequest(format!("invalid blockNumber hex: {}", e))
+        })
     }
 }
 

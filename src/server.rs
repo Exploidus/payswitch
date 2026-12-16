@@ -206,7 +206,7 @@ fn to_hex(bytes: &[u8]) -> String {
 /// Strict hex decoder: no panics on odd length or non-ASCII input.
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         return None;
     }
     b.chunks(2)
@@ -236,7 +236,7 @@ async fn require_api_key(State(state): State<Arc<AppState>>, req: Request, next:
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
-        let authorized = provided.map_or(false, |p| secure_eq(p.as_bytes(), expected.as_bytes()));
+        let authorized = provided.is_some_and(|p| secure_eq(p.as_bytes(), expected.as_bytes()));
         if !authorized {
             return failure::<()>(StatusCode::UNAUTHORIZED, "missing or invalid API key")
                 .into_response();
@@ -591,8 +591,14 @@ async fn cross_border_handler(
         &route,
     ) {
         Ok((transfer, target_amount)) => {
-            state.metrics.fx_settlements_total.fetch_add(1, Ordering::Relaxed);
-            state.metrics.transfers_total.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .fx_settlements_total
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .transfers_total
+                .fetch_add(1, Ordering::Relaxed);
             ok(
                 StatusCode::OK,
                 CrossBorderSettlementResponse {
@@ -652,7 +658,10 @@ async fn btc_payout_handler(
         Currency::BTC,
     ) {
         Ok(transfer) => {
-            state.metrics.btc_payouts_total.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .btc_payouts_total
+                .fetch_add(1, Ordering::Relaxed);
             {
                 state.btc_payout_expectations.lock().insert(
                     transfer.id,
@@ -892,8 +901,14 @@ async fn stablecoin_payout_handler(
     };
     match res {
         Ok(transfer) => {
-            state.metrics.stablecoin_payouts_total.fetch_add(1, Ordering::Relaxed);
-            state.metrics.transfers_total.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .stablecoin_payouts_total
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .transfers_total
+                .fetch_add(1, Ordering::Relaxed);
             ok(
                 StatusCode::CREATED,
                 StablecoinPayoutResponse {
@@ -1039,8 +1054,14 @@ async fn fx_capture_handler(
     match router.capture_cross_border_settlement(&pending, fee_account) {
         Ok(transfer) => {
             state.pending_fx.lock().remove(&hold_id);
-            state.metrics.fx_settlements_total.fetch_add(1, Ordering::Relaxed);
-            state.metrics.transfers_total.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .fx_settlements_total
+                .fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .transfers_total
+                .fetch_add(1, Ordering::Relaxed);
             ok(StatusCode::OK, transfer)
         }
         Err(e) => fail(e),
@@ -1079,7 +1100,10 @@ async fn replication_feed_handler(
         .limit
         .unwrap_or(REPLICATION_DEFAULT_LIMIT)
         .clamp(1, REPLICATION_MAX_LIMIT);
-    match state.replication_feed.fetch_since_checked(q.after_seq, limit) {
+    match state
+        .replication_feed
+        .fetch_since_checked(q.after_seq, limit)
+    {
         Ok(entries) => ok(StatusCode::OK, entries),
         // The replica fell behind the retained window and must re-bootstrap from a snapshot.
         Err(e) => failure(StatusCode::GONE, e.to_string()),
@@ -1113,7 +1137,11 @@ async fn btc_confirm_handler(
     if req.txid.len() != 64 || !req.txid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return failure(StatusCode::BAD_REQUEST, "txid must be 64 hex characters");
     }
-    let expectation = match state.btc_payout_expectations.lock().get(&req.hold_transfer_id) {
+    let expectation = match state
+        .btc_payout_expectations
+        .lock()
+        .get(&req.hold_transfer_id)
+    {
         Some(e) => e.clone(),
         None => {
             return failure(
@@ -1246,8 +1274,17 @@ async fn auth_rate_limit_middleware(
 
     // Authenticate and verify signature BEFORE touching the rate-limiter bucket so an
     // unauthenticated attacker cannot exhaust a victim's quota or bloat the bucket map.
-    if let Err(status) = authorize_headers(&sec.auth, &parts.headers, &method, &path, &bytes, required_role) {
-        sec.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+    if let Err(status) = authorize_headers(
+        &sec.auth,
+        &parts.headers,
+        &method,
+        &path,
+        &bytes,
+        required_role,
+    ) {
+        sec.metrics
+            .auth_failures_total
+            .fetch_add(1, Ordering::Relaxed);
         return Err(status);
     }
 
@@ -1278,5 +1315,8 @@ pub fn create_protected_router(
         limiter,
         metrics: state.metrics.clone(),
     };
-    create_router(state).layer(middleware::from_fn_with_state(sec, auth_rate_limit_middleware))
+    create_router(state).layer(middleware::from_fn_with_state(
+        sec,
+        auth_rate_limit_middleware,
+    ))
 }

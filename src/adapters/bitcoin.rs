@@ -329,13 +329,13 @@ pub fn parse_bolt11_invoice(invoice: &str) -> Result<(BtcNetwork, Option<u64>), 
         Some('m') => base.checked_mul(100_000),
         Some('u') => base.checked_mul(100),
         Some('n') => {
-            if base % 10 != 0 {
+            if !base.is_multiple_of(10) {
                 return Err(bad("sub-satoshi amount not supported"));
             }
             Some(base / 10)
         }
         Some('p') => {
-            if base % 10_000 != 0 {
+            if !base.is_multiple_of(10_000) {
                 return Err(bad("sub-satoshi amount not supported"));
             }
             Some(base / 10_000)

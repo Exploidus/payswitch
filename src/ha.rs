@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 use crate::error::PaySwitchError;
 use crate::ledger::Ledger;

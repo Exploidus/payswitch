@@ -37,12 +37,12 @@ External payment rails fail mid-flight or settle asynchronously. `Ledger` provid
 
 ## 4. Benchmark
 
-Single-threaded release benchmark on Windows x86_64 (`cargo bench --bench engine_throughput`, Criterion 0.5, 100 samples, 8.2M iterations):
+Single-threaded in-memory ledger microbenchmark on Windows x86_64 (`cargo bench --bench engine_throughput`, Criterion 0.5, 100 samples, 7.1M iterations; excludes WAL `fsync` and HTTP/network I/O):
 
 | Benchmark | Lower | Median | Upper |
 |---|---:|---:|---:|
-| `ledger_transfer_throughput` | 504.09 ns | 798.75 ns | 1.4211 us |
+| `ledger_transfer_throughput` | 469.99 ns | 908.44 ns | 1.8782 us |
 
 ## 5. Current Scope and Limits
 
-PaySwitch currently runs as a single-node in-memory `RwLock<HashMap>` ledger with local WAL persistence. Live `bitcoind` RPC broadcasting, LND gRPC signing, and multi-node replication are outside the current single-node core.
+PaySwitch currently runs as a single-node in-memory `RwLock<HashMap>` ledger with local WAL persistence (`src/wal.rs`) and optional async RPC/TCP transport clients (`src/adapters/transport.rs`). Multi-node replication (Raft) and certified production rail credentials (e.g. bKash tokenized / Nagad RSA APIs) are outside the current single-node core.

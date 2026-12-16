@@ -3,9 +3,11 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24886517.svg)](https://doi.org/10.5281/zenodo.24886517)
 [![Crates.io](https://img.shields.io/crates/v/payswitch.svg)](https://crates.io/crates/payswitch)
 
-Double-entry ledger, write-ahead log, and multi-rail settlement switch in Rust.
+Double-entry ledger, write-ahead log, and multi-rail settlement switch in Rust (research prototype).
 
-Supports fiat minor units (`USD`, `EUR`, `GBP`, `BDT`, `SGD`), `USDC` ($10^{-6}$), and `BTC` satoshis ($10^{-8}$) with ISO 8583, ISO 20022 (`pacs.008`/`pacs.002`/`camt.053`), NPSB, instant/MFS webhooks (UPI, Pix, bKash, Nagad, M-Pesa, FedNow), Bitcoin L1 (Bech32/Bech32m + UTXO coin selection), Lightning BOLT-11, and EVM/Solana `USDC` adapters behind an Axum HTTP API and async RPC/TCP transports.
+> **Disclaimer:** PaySwitch is an independent open-source project and is **not** affiliated with, endorsed by, or certified by bKash, Nagad, UPI, Pix, M-Pesa, FedNow, or Bangladesh Bank. All product names and trademarks belong to their respective owners.
+
+Supports fiat minor units (`USD`, `EUR`, `GBP`, `BDT`, `SGD`), `USDC` ($10^{-6}$), and `BTC` satoshis ($10^{-8}$) with ISO 8583, ISO 20022 (`pacs.008`/`pacs.002`/`camt.053`), NPSB, generic instant/MFS webhook verification adapters (modeled on UPI, Pix, bKash, Nagad, M-Pesa, FedNow—not official tokenized/RSA production APIs), Bitcoin L1 (Bech32/Bech32m + UTXO coin selection), Lightning BOLT-11, and EVM/Solana `USDC` adapters behind an Axum HTTP API and optional async RPC/TCP transports.
 
 ## Build and Test
 
@@ -26,7 +28,7 @@ cargo run --bin payswitch-node
 
 ## Benchmark
 
-Measured on Windows x86_64 (`cargo bench --bench engine_throughput`, 100 samples, 7.1M iterations):
+In-memory ledger transfer microbenchmark on Windows x86_64 (`cargo bench --bench engine_throughput`, Criterion 0.5, 100 samples, 7.1M iterations; excludes WAL `fsync` and HTTP/network I/O):
 
 ```
 ledger_transfer_throughput: [469.99 ns  908.44 ns  1.8782 us]

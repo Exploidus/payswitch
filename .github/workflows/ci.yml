@@ -32,5 +32,7 @@ jobs:
         run: cargo test --verbose
 
       - name: Check Code Formatting
-        run: cargo fmt --check --quiet
-        continue-on-error: true
+        run: cargo fmt --check
+
+      - name: Run Clippy Lints
+        run: cargo clippy --all-targets -- -D warnings

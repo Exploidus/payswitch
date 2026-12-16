@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use chrono::Utc;
@@ -11,13 +10,18 @@ use payswitch::{
     create_router, AccountType, Amount, AppState, ComplianceEngine, CompliancePolicy,
     CrossBorderRoute, Currency, Ledger, PaymentRouter,
 };
+use std::sync::Arc;
 use tower::ServiceExt;
 
 #[test]
 fn test_hmac_request_signing_and_rbac() {
     let auth = AuthRegistry::new(300);
     auth.register_key("op-key-1", b"super-secret-op".as_slice(), ApiRole::Operator);
-    auth.register_key("aud-key-1", b"super-secret-aud".as_slice(), ApiRole::Auditor);
+    auth.register_key(
+        "aud-key-1",
+        b"super-secret-aud".as_slice(),
+        ApiRole::Auditor,
+    );
 
     let ts = Utc::now().timestamp();
     let body = br#"{"amount":1000}"#;
@@ -29,19 +33,43 @@ fn test_hmac_request_signing_and_rbac() {
         "X-PaySwitch-Timestamp",
         HeaderValue::from_str(&ts.to_string()).unwrap(),
     );
-    headers.insert("X-PaySwitch-Signature", HeaderValue::from_str(&sig).unwrap());
+    headers.insert(
+        "X-PaySwitch-Signature",
+        HeaderValue::from_str(&sig).unwrap(),
+    );
 
     assert_eq!(
-        authorize_headers(&auth, &headers, "POST", "/api/v1/transfers", body, ApiRole::Operator),
+        authorize_headers(
+            &auth,
+            &headers,
+            "POST",
+            "/api/v1/transfers",
+            body,
+            ApiRole::Operator
+        ),
         Ok(ApiRole::Operator)
     );
     // Operator cannot access Admin endpoints (fresh signature so RBAC, not replay, triggers 403)
     let ts2 = ts + 1;
-    let sig2 = AuthRegistry::sign_payload(b"super-secret-op", ts2, "POST", "/api/v1/transfers", body);
-    headers.insert("X-PaySwitch-Timestamp", HeaderValue::from_str(&ts2.to_string()).unwrap());
-    headers.insert("X-PaySwitch-Signature", HeaderValue::from_str(&sig2).unwrap());
+    let sig2 =
+        AuthRegistry::sign_payload(b"super-secret-op", ts2, "POST", "/api/v1/transfers", body);
+    headers.insert(
+        "X-PaySwitch-Timestamp",
+        HeaderValue::from_str(&ts2.to_string()).unwrap(),
+    );
+    headers.insert(
+        "X-PaySwitch-Signature",
+        HeaderValue::from_str(&sig2).unwrap(),
+    );
     assert_eq!(
-        authorize_headers(&auth, &headers, "POST", "/api/v1/transfers", body, ApiRole::Admin),
+        authorize_headers(
+            &auth,
+            &headers,
+            "POST",
+            "/api/v1/transfers",
+            body,
+            ApiRole::Admin
+        ),
         Err(StatusCode::FORBIDDEN)
     );
 }
@@ -55,9 +83,15 @@ fn test_signed_wal_snapshot_and_compaction() {
     let vault = ledger.create_account(AccountType::Asset, Currency::USD);
     let a = ledger.create_account(AccountType::Liability, Currency::USD);
     let b = ledger.create_account(AccountType::Liability, Currency::USD);
-    ledger.credit_inbound_settlement(vault, Amount(5000), Currency::USD).unwrap();
-    ledger.credit_inbound_settlement(a, Amount(5000), Currency::USD).unwrap();
-    let tr = ledger.execute_transfer(a, b, Amount(1200), Currency::USD).unwrap();
+    ledger
+        .credit_inbound_settlement(vault, Amount(5000), Currency::USD)
+        .unwrap();
+    ledger
+        .credit_inbound_settlement(a, Amount(5000), Currency::USD)
+        .unwrap();
+    let tr = ledger
+        .execute_transfer(a, b, Amount(1200), Currency::USD)
+        .unwrap();
     wal.append(&payswitch::WalRecord::Transfer(tr)).unwrap();
 
     let key = b"snapshot-hmac-key";
@@ -161,9 +195,15 @@ async fn test_prometheus_metrics_and_reconciliation_endpoints() {
     let vault = ledger.create_account(AccountType::Asset, Currency::USD);
     let a = ledger.create_account(AccountType::Liability, Currency::USD);
     let b = ledger.create_account(AccountType::Liability, Currency::USD);
-    ledger.credit_inbound_settlement(vault, Amount(10_000), Currency::USD).unwrap();
-    ledger.credit_inbound_settlement(a, Amount(10_000), Currency::USD).unwrap();
-    ledger.execute_transfer(a, b, Amount(2500), Currency::USD).unwrap();
+    ledger
+        .credit_inbound_settlement(vault, Amount(10_000), Currency::USD)
+        .unwrap();
+    ledger
+        .credit_inbound_settlement(a, Amount(10_000), Currency::USD)
+        .unwrap();
+    ledger
+        .execute_transfer(a, b, Amount(2500), Currency::USD)
+        .unwrap();
 
     let app = create_router(Arc::new(AppState::new(
         ledger,
@@ -172,7 +212,12 @@ async fn test_prometheus_metrics_and_reconciliation_endpoints() {
 
     let m_resp = app
         .clone()
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(m_resp.status(), StatusCode::OK);
@@ -195,10 +240,8 @@ async fn test_prometheus_metrics_and_reconciliation_endpoints() {
         .await
         .unwrap();
     assert_eq!(r_resp.status(), StatusCode::OK);
-    let r_json: serde_json::Value = serde_json::from_slice(
-        &to_bytes(r_resp.into_body(), usize::MAX).await.unwrap(),
-    )
-    .unwrap();
+    let r_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(r_json["data"]["invariants_valid"], true);
     assert_eq!(r_json["data"]["transfer_count"], 1);
 }

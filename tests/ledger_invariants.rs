@@ -16,18 +16,31 @@ fn test_double_entry_balance_conservation() {
     let dest_id = ledger.create_account(AccountType::Liability, usd);
 
     // Initial deposit
-    ledger.credit_inbound_settlement(source_id, Amount(1_000_000), usd).unwrap(); // $10,000.00
+    ledger
+        .credit_inbound_settlement(source_id, Amount(1_000_000), usd)
+        .unwrap(); // $10,000.00
 
-    assert_eq!(ledger.get_account(source_id).unwrap().settled_balance.0, 1_000_000);
+    assert_eq!(
+        ledger.get_account(source_id).unwrap().settled_balance.0,
+        1_000_000
+    );
     assert_eq!(ledger.get_account(dest_id).unwrap().settled_balance.0, 0);
 
     // Transfer $250.00
-    let transfer = ledger.execute_transfer(source_id, dest_id, Amount(25_000), usd).unwrap();
+    let transfer = ledger
+        .execute_transfer(source_id, dest_id, Amount(25_000), usd)
+        .unwrap();
     assert_eq!(transfer.amount.0, 25_000);
 
     // Invariant: Source decreased by 25_000, Dest increased by 25_000
-    assert_eq!(ledger.get_account(source_id).unwrap().settled_balance.0, 975_000);
-    assert_eq!(ledger.get_account(dest_id).unwrap().settled_balance.0, 25_000);
+    assert_eq!(
+        ledger.get_account(source_id).unwrap().settled_balance.0,
+        975_000
+    );
+    assert_eq!(
+        ledger.get_account(dest_id).unwrap().settled_balance.0,
+        25_000
+    );
 
     // Total circulating units remain exactly conserved
     let total_circulation = ledger.get_account(source_id).unwrap().settled_balance.0
@@ -43,7 +56,9 @@ fn test_overdraft_prevention() {
     let acc_a = ledger.create_account(AccountType::Asset, usd);
     let acc_b = ledger.create_account(AccountType::Liability, usd);
 
-    ledger.credit_inbound_settlement(acc_a, Amount(5_000), usd).unwrap(); // $50.00
+    ledger
+        .credit_inbound_settlement(acc_a, Amount(5_000), usd)
+        .unwrap(); // $50.00
 
     // Attempting to withdraw $100.00 when only $50.00 is available must fail
     let result = ledger.execute_transfer(acc_a, acc_b, Amount(10_000), usd);
@@ -60,7 +75,9 @@ fn test_currency_segregation_enforcement() {
     let acc_usd = ledger.create_account(AccountType::Asset, Currency::USD);
     let acc_bdt = ledger.create_account(AccountType::Liability, Currency::BDT);
 
-    ledger.credit_inbound_settlement(acc_usd, Amount(500_000), Currency::USD).unwrap();
+    ledger
+        .credit_inbound_settlement(acc_usd, Amount(500_000), Currency::USD)
+        .unwrap();
 
     // Direct ledger transfer across different currencies must be rejected
     let result = ledger.execute_transfer(acc_usd, acc_bdt, Amount(10_000), Currency::USD);
@@ -75,13 +92,17 @@ fn test_merkle_chain_integrity_verification() {
     let vault = ledger.create_account(AccountType::Asset, usd);
     let customer = ledger.create_account(AccountType::Liability, usd);
 
-    ledger.credit_inbound_settlement(vault, Amount(100_000_000), usd).unwrap();
+    ledger
+        .credit_inbound_settlement(vault, Amount(100_000_000), usd)
+        .unwrap();
 
     let mut hashes = Vec::new();
 
     // Perform 100 consecutive transfers
     for _ in 0..100 {
-        let tx = ledger.execute_transfer(vault, customer, Amount(1_000), usd).unwrap();
+        let tx = ledger
+            .execute_transfer(vault, customer, Amount(1_000), usd)
+            .unwrap();
         hashes.push((tx.previous_entry_hash, tx.entry_hash));
     }
 
@@ -89,7 +110,12 @@ fn test_merkle_chain_integrity_verification() {
 
     // Verify cryptographic linkage: entry[i].previous == entry[i-1].hash
     for i in 1..hashes.len() {
-        assert_eq!(hashes[i].0, hashes[i - 1].1, "Merkle chain linkage broken at index {}", i);
+        assert_eq!(
+            hashes[i].0,
+            hashes[i - 1].1,
+            "Merkle chain linkage broken at index {}",
+            i
+        );
     }
 }
 
@@ -102,7 +128,9 @@ fn test_cross_border_fx_router() {
     let platform_fee_id = ledger.create_account(AccountType::Equity, usd);
     let merchant_id = ledger.create_account(AccountType::Liability, usd);
 
-    ledger.credit_inbound_settlement(nostro_id, Amount(100_000), usd).unwrap(); // $1,000.00
+    ledger
+        .credit_inbound_settlement(nostro_id, Amount(100_000), usd)
+        .unwrap(); // $1,000.00
 
     let router = PaymentRouter::new(&ledger);
 
@@ -125,8 +153,18 @@ fn test_cross_border_fx_router() {
     assert_eq!(transfer.amount.0, 99_250);
     assert_eq!(bdt_equiv.0, 12_058_875);
 
-    assert_eq!(ledger.get_account(platform_fee_id).unwrap().settled_balance.0, 750);
-    assert_eq!(ledger.get_account(merchant_id).unwrap().settled_balance.0, 99_250);
+    assert_eq!(
+        ledger
+            .get_account(platform_fee_id)
+            .unwrap()
+            .settled_balance
+            .0,
+        750
+    );
+    assert_eq!(
+        ledger.get_account(merchant_id).unwrap().settled_balance.0,
+        99_250
+    );
     assert_eq!(ledger.get_account(nostro_id).unwrap().settled_balance.0, 0);
 }
 
@@ -146,7 +184,7 @@ fn test_iso20022_and_domestic_payout_generation() {
 
     assert!(pacs.validate().is_ok());
 
-    let bdt_settlement = Amount(607_500_00); // 607,500.00 BDT
+    let bdt_settlement = Amount(60_750_000); // 607,500.00 BDT
     let domestic_instruction = DomesticSettlementInstruction::new(
         BangladeshClearingRail::MfsBinimoy,
         Uuid::new_v4(),

@@ -34,7 +34,11 @@ fn test_wal_append_and_recovery() {
 
     assert_eq!(records.len(), 2);
     match &records[0] {
-        WalRecord::CreateAccount { id, account_type, currency } => {
+        WalRecord::CreateAccount {
+            id,
+            account_type,
+            currency,
+        } => {
             assert_eq!(*id, account_id);
             assert_eq!(*account_type, AccountType::Asset);
             assert_eq!(*currency, Currency::USD);
@@ -43,7 +47,11 @@ fn test_wal_append_and_recovery() {
     }
 
     match &records[1] {
-        WalRecord::CreditInbound { account_id: id, amount, currency } => {
+        WalRecord::CreditInbound {
+            account_id: id,
+            amount,
+            currency,
+        } => {
             assert_eq!(*id, account_id);
             assert_eq!(amount.0, 500_000);
             assert_eq!(*currency, Currency::USD);

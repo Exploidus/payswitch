@@ -1,10 +1,10 @@
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::adapters::transport::{BitcoindRpcClient, EvmJsonRpcClient};
@@ -345,7 +345,9 @@ impl SettlementQueue {
                 } => {
                     let rpc_res = match btc_client {
                         Some(client) => {
-                            client.call("getrawtransaction", json!([txid, true]), 1).await
+                            client
+                                .call("getrawtransaction", json!([txid, true]), 1)
+                                .await
                         }
                         None => Err(PaySwitchError::InvalidRailRequest("no btc_client".into())),
                     };

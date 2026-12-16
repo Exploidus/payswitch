@@ -117,9 +117,9 @@ const BEFTN_MAX_ENTRIES: usize = 100_000;
 fn beftn_token_ok(value: &str, max_len: usize, allow_space: bool) -> bool {
     !value.is_empty()
         && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || (allow_space && b == b' '))
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || (allow_space && b == b' ')
+        })
 }
 
 /// BEFTN (Bangladesh Electronic Funds Transfer Network) batch clearing entry.
@@ -140,7 +140,8 @@ impl BeftnEntry {
         if !beftn_token_ok(&self.trace_number, 35, false) {
             return bad("BEFTN trace_number must be 1..=35 chars of [A-Za-z0-9-_]");
         }
-        if self.receiving_routing.len() != 9 || !self.receiving_routing.bytes().all(|b| b.is_ascii_digit())
+        if self.receiving_routing.len() != 9
+            || !self.receiving_routing.bytes().all(|b| b.is_ascii_digit())
         {
             return bad("BEFTN receiving routing number must be 9 digits");
         }
@@ -258,7 +259,10 @@ impl BeftnBatch {
         self.validate()?;
         let total = self.total_amount_paisa()?;
         let mut lines = Vec::with_capacity(self.entries.len() + 2);
-        lines.push(format!("HDR|BEFTN|{}|{}", self.batch_id, self.originating_routing));
+        lines.push(format!(
+            "HDR|BEFTN|{}|{}",
+            self.batch_id, self.originating_routing
+        ));
         for e in &self.entries {
             lines.push(format!(
                 "ENT|{}|{}|{}|{}|{}",

@@ -22,7 +22,7 @@ fn test_sanctions_entity_screening() {
 fn test_aml_velocity_and_threshold_limits() {
     let policy = CompliancePolicy {
         max_single_transaction_limit: 100_000, // $1,000.00
-        daily_velocity_limit: 250_000,        // $2,500.00
+        daily_velocity_limit: 250_000,         // $2,500.00
         max_hourly_velocity_count: 3,
     };
     let engine = ComplianceEngine::new(policy);

@@ -1,7 +1,7 @@
 use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::adapters::instant_mfs::{hmac_sha256_hex, verify_hmac_sha256_hex};
 use crate::error::PaySwitchError;
@@ -18,12 +18,12 @@ pub enum ApiRole {
 
 impl ApiRole {
     pub fn allows(&self, required: ApiRole) -> bool {
-        match (self, required) {
-            (ApiRole::Admin, _) => true,
-            (ApiRole::Operator, ApiRole::Operator | ApiRole::Auditor) => true,
-            (ApiRole::Auditor, ApiRole::Auditor) => true,
-            _ => false,
-        }
+        matches!(
+            (self, required),
+            (ApiRole::Admin, _)
+                | (ApiRole::Operator, ApiRole::Operator | ApiRole::Auditor)
+                | (ApiRole::Auditor, ApiRole::Auditor)
+        )
     }
 }
 
@@ -119,6 +119,7 @@ impl AuthRegistry {
     ///
     /// Signature verification always precedes the RBAC role check, and unknown `key_id` vs bad
     /// signature return identical errors to prevent key/role enumeration.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_request_classified(
         &self,
         key_id: &str,
@@ -134,7 +135,9 @@ impl AuthRegistry {
         if skew > self.max_clock_skew_secs {
             return Err((
                 AuthFailureKind::Unauthorized,
-                PaySwitchError::InvalidRailRequest("request timestamp outside replay window".into()),
+                PaySwitchError::InvalidRailRequest(
+                    "request timestamp outside replay window".into(),
+                ),
             ));
         }
 
@@ -182,7 +185,8 @@ impl AuthRegistry {
                     ),
                 ));
             }
-            let expiry = timestamp.saturating_add(self.max_clock_skew_secs.min(i64::MAX as u64) as i64);
+            let expiry =
+                timestamp.saturating_add(self.max_clock_skew_secs.min(i64::MAX as u64) as i64);
             cache.insert(cache_key, expiry);
         }
 
@@ -196,6 +200,7 @@ impl AuthRegistry {
         Ok(role)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_request(
         &self,
         key_id: &str,

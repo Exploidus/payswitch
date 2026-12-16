@@ -165,6 +165,7 @@ impl WriteAheadLog {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path_buf)
             .map_err(|e| io_err("Failed to open WAL file", e))?;
 
@@ -342,11 +343,12 @@ impl WriteAheadLog {
         };
         let snap_path = self.path.with_extension("snapshot.json");
         let tmp_path = self.path.with_extension("snapshot.json.tmp");
-        let snap_bytes = serde_json::to_vec_pretty(&signed)
-            .map_err(|e| PaySwitchError::Internal(format!("Signed snapshot encode failed: {}", e)))?;
+        let snap_bytes = serde_json::to_vec_pretty(&signed).map_err(|e| {
+            PaySwitchError::Internal(format!("Signed snapshot encode failed: {}", e))
+        })?;
         {
-            let mut f = File::create(&tmp_path)
-                .map_err(|e| io_err("Failed to create temp snapshot", e))?;
+            let mut f =
+                File::create(&tmp_path).map_err(|e| io_err("Failed to create temp snapshot", e))?;
             f.write_all(&snap_bytes)
                 .map_err(|e| io_err("Failed to write temp snapshot", e))?;
             f.sync_data()

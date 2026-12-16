@@ -52,11 +52,13 @@ fn normalize_words(name: &str) -> Vec<String> {
 ///
 /// NOTE: the built-in watch list is a tiny placeholder. Production deployments must load a real,
 /// regularly refreshed list (OFAC/UN/EU...) via `add_sanctioned_entity`, and counterparty names
+type AccountVelocityHistory = HashMap<Uuid, Vec<(DateTime<Utc>, u128)>>;
+
 /// must come from a verified source rather than from the unauthenticated request body.
 pub struct ComplianceEngine {
     policy: CompliancePolicy,
     sanctions_list: RwLock<HashSet<String>>,
-    account_history: RwLock<HashMap<Uuid, Vec<(DateTime<Utc>, u128)>>>,
+    account_history: RwLock<AccountVelocityHistory>,
 }
 
 impl ComplianceEngine {

@@ -44,7 +44,7 @@ fn test_iso20022_pacs008_and_camt053_xml() {
         "DEUTDEFF",
         "Alice",
         "DE89370400440532013000",
-        Amount(250_00),
+        Amount(25_000),
         Currency::EUR,
         "CITIUS33",
         "Bob",
@@ -61,10 +61,10 @@ fn test_iso20022_pacs008_and_camt053_xml() {
         statement_id: "STMT-2026-12".into(),
         account_iban: "DE89370400440532013000".into(),
         currency: Currency::EUR,
-        closing_balance: Amount(500_00),
+        closing_balance: Amount(50_000),
         entries: vec![Camt053StatementEntry {
             transfer_id: Uuid::new_v4(),
-            amount: Amount(250_00),
+            amount: Amount(25_000),
             is_credit: true,
             booking_time: Utc::now(),
         }],
@@ -166,17 +166,19 @@ async fn test_live_rpc_and_iso8583_tcp_transports() {
         )
         .route(
             "/lnd/v1/channels/transactions",
-            post(|headers: HeaderMap, AxumJson(body): AxumJson<serde_json::Value>| async move {
-                let mac = headers
-                    .get("Grpc-Metadata-macaroon")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                AxumJson(json!({
-                    "macaroon_ok": mac == "deadbeef",
-                    "payment_request": body["payment_request"],
-                    "payment_error": ""
-                }))
-            }),
+            post(
+                |headers: HeaderMap, AxumJson(body): AxumJson<serde_json::Value>| async move {
+                    let mac = headers
+                        .get("Grpc-Metadata-macaroon")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    AxumJson(json!({
+                        "macaroon_ok": mac == "deadbeef",
+                        "payment_request": body["payment_request"],
+                        "payment_error": ""
+                    }))
+                },
+            ),
         )
         .route(
             "/evm",

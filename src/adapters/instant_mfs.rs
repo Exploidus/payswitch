@@ -1,9 +1,18 @@
+//! Generic Instant / Mobile Financial Service (MFS) webhook abstraction.
+//!
+//! Models HMAC-SHA256 webhook verification and local sandbox simulation for rails
+//! such as UPI, Pix, bKash, Nagad, M-Pesa, and FedNow. Note: these are generic
+//! webhook/alias adapters, not official bKash tokenized or Nagad RSA APIs.
+
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 use crate::adapters::bitcoin::RailAdapter;
 use crate::currency::Currency;
 use crate::error::PaySwitchError;
+
+type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InstantRail {
@@ -26,30 +35,9 @@ pub struct InstantWebhookEvent {
 }
 
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed: [u8; 32] = Sha256::digest(key).into();
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash: [u8; 32] = inner.finalize().into();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(msg);
+    mac.finalize().into_bytes().into()
 }
 
 pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
@@ -62,16 +50,20 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
 }
 
 pub fn verify_hmac_sha256_hex(key: &[u8], msg: &[u8], signature_hex: &str) -> bool {
-    let expected = hmac_sha256_hex(key, msg);
-    let provided = signature_hex.trim().to_ascii_lowercase();
-    if expected.len() != provided.len() {
+    let provided = signature_hex.trim();
+    if provided.len() != 64 || !provided.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
-    let mut diff = 0u8;
-    for (a, b) in expected.bytes().zip(provided.bytes()) {
-        diff |= a ^ b;
+    let mut sig_bytes = [0u8; 32];
+    for i in 0..32 {
+        let Ok(byte) = u8::from_str_radix(&provided[i * 2..i * 2 + 2], 16) else {
+            return false;
+        };
+        sig_bytes[i] = byte;
     }
-    diff == 0
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(msg);
+    mac.verify_slice(&sig_bytes).is_ok()
 }
 
 pub fn validate_instant_alias(rail: InstantRail, alias: &str) -> Result<(), PaySwitchError> {

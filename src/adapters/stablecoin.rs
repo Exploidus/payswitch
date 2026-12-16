@@ -45,7 +45,7 @@ pub fn validate_evm_address(addr: &str) -> Result<(), PaySwitchError> {
 /// A Solana address is a Base58-encoded 32-byte public key.
 pub fn validate_solana_address(addr: &str) -> Result<(), PaySwitchError> {
     let ok = (32..=44).contains(&addr.len())
-        && base58_decode(addr).map_or(false, |bytes| bytes.len() == 32);
+        && base58_decode(addr).is_some_and(|bytes| bytes.len() == 32);
     if ok {
         Ok(())
     } else {
