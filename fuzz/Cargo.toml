@@ -1,0 +1,35 @@
+[package]
+name = "payswitch-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.payswitch]
+path = ".."
+
+[[bin]]
+name = "fuzz_iso8583"
+path = "fuzz_targets/fuzz_iso8583.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wal_boot"
+path = "fuzz_targets/fuzz_wal_boot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_webhook"
+path = "fuzz_targets/fuzz_webhook.rs"
+test = false
+doc = false
+bench = false

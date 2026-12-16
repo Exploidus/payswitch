@@ -1,0 +1,28 @@
+name: Release SBOM
+
+on:
+  release:
+    types: [ published ]
+
+permissions:
+  contents: write
+
+jobs:
+  attach-sbom:
+    name: Generate & Attach CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@v4
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: payswitch-${{ github.ref_name }}.cdx.json
+
+      - name: Upload SBOM to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" "payswitch-${{ github.ref_name }}.cdx.json" --clobber

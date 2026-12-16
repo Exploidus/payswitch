@@ -36,3 +36,57 @@ jobs:
 
       - name: Run Clippy Lints
         run: cargo clippy --all-targets -- -D warnings
+
+  audit:
+    name: Security Advisory Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  sbom:
+    name: Generate CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: payswitch.cdx.json
+
+      - name: Upload SBOM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: payswitch-sbom
+          path: payswitch.cdx.json
+
+  fuzz-smoke:
+    name: Fuzzing Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Nightly Toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@cargo-fuzz
+
+      - name: Fuzz ISO 8583 Parser (15s)
+        run: cargo fuzz run fuzz_iso8583 -- -max_total_time=15
+
+      - name: Fuzz WAL Recovery (15s)
+        run: cargo fuzz run fuzz_wal_boot -- -max_total_time=15
+
+      - name: Fuzz Instant MFS Webhook (15s)
+        run: cargo fuzz run fuzz_webhook -- -max_total_time=15
