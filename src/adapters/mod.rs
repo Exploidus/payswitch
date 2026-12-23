@@ -5,6 +5,7 @@ pub mod bitcoin;
 pub mod instant_mfs;
 pub mod iso20022;
 pub mod iso8583;
+pub mod mpesa_momo;
 pub mod npsb;
 pub mod stablecoin;
 pub mod transport;
