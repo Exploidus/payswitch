@@ -7,7 +7,7 @@ Double-entry ledger, write-ahead log, and multi-rail settlement switch in Rust (
 
 > **Disclaimer:** PaySwitch is an independent open-source project and is **not** affiliated with, endorsed by, or certified by bKash, Nagad, UPI, Pix, M-Pesa, FedNow, or Bangladesh Bank. All product names and trademarks belong to their respective owners.
 
-Supports fiat minor units (`USD`, `EUR`, `GBP`, `BDT`, `SGD`), `USDC` ($10^{-6}$), and `BTC` satoshis ($10^{-8}$) with ISO 8583, ISO 20022 (`pacs.008`/`pacs.002`/`camt.053`), NPSB, generic instant/MFS webhook verification adapters (modeled on UPI, Pix, bKash, Nagad, M-Pesa, FedNow—not official tokenized/RSA production APIs), Bitcoin L1 (Bech32/Bech32m + UTXO coin selection), Lightning BOLT-11, and EVM/Solana `USDC` adapters behind an Axum HTTP API and optional async RPC/TCP transports.
+Supports fiat minor units (`USD`, `EUR`, `GBP`, `BDT`, `SGD`, `KES`, `UGX`, `TZS`, `GHS`), `USDC` ($10^{-6}$), and `BTC` satoshis ($10^{-8}$) with ISO 8583, ISO 20022 (`pacs.008`/`pacs.002`/`camt.053`), NPSB, Safaricom M-Pesa Daraja & MTN MoMo sandbox/statement adapters (`mpesa_momo.rs`), generic instant/MFS webhook verification adapters, Bitcoin L1 (Bech32/Bech32m + UTXO coin selection), Lightning BOLT-11, and EVM/Solana `USDC` adapters behind an Axum HTTP API and optional async RPC/TCP transports.
 
 ## Build and Test
 
@@ -15,6 +15,7 @@ Supports fiat minor units (`USD`, `EUR`, `GBP`, `BDT`, `SGD`), `USDC` ($10^{-6}$
 cargo test
 cargo bench --bench engine_throughput
 cargo run --bin payswitch-node
+cargo run --bin payswitch-node -- reconcile --wal payswitch.wal --statement stmt.csv --provider mpesa --currency KES --format csv
 ```
 
 ## Layout
@@ -32,7 +33,10 @@ In-memory ledger transfer microbenchmark on Windows x86_64 (`cargo bench --bench
 
 ```
 ledger_transfer_throughput: [469.99 ns  908.44 ns  1.8782 us]
+lock_contention_4_writers_plus_sweeper: [11.837 ms  12.248 ms  12.645 ms]
 ```
+
+(`lock_contention_4_writers_plus_sweeper` spawns 4 concurrent transfer threads × 25 transfers + 1 concurrent TTL sweeper thread × 5 reserve/sweep cycles per sample under the single ledger `RwLock`.)
 
 ## License
 
