@@ -138,6 +138,10 @@ impl Iso8583Message {
             Currency::GBP => "826",
             Currency::BDT => "050",
             Currency::SGD => "702",
+            Currency::KES => "404",
+            Currency::UGX => "800",
+            Currency::TZS => "834",
+            Currency::GHS => "936",
             Currency::USDC | Currency::BTC => "999",
         }
     }

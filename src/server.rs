@@ -256,9 +256,15 @@ async fn require_api_key(State(state): State<Arc<AppState>>, req: Request, next:
 /// so it can only be name-screened.
 fn policy_amount(currency: Currency, amount: Amount) -> Option<Amount> {
     match currency {
-        Currency::USD | Currency::EUR | Currency::GBP | Currency::BDT | Currency::SGD => {
-            Some(amount)
-        }
+        Currency::USD
+        | Currency::EUR
+        | Currency::GBP
+        | Currency::BDT
+        | Currency::SGD
+        | Currency::KES
+        | Currency::TZS
+        | Currency::GHS => Some(amount),
+        Currency::UGX => Some(Amount(amount.0.saturating_mul(100))),
         Currency::USDC => Some(Amount(amount.0 / 10_000)),
         Currency::BTC => None,
     }

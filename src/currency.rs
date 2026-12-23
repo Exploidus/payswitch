@@ -8,6 +8,10 @@ pub enum Currency {
     GBP,
     BDT,
     SGD,
+    KES,
+    UGX,
+    TZS,
+    GHS,
     USDC,
     BTC,
 }
@@ -16,7 +20,15 @@ impl Currency {
     /// Returns the decimal exponent (precision) for internal representation.
     pub fn precision(&self) -> u32 {
         match self {
-            Currency::USD | Currency::EUR | Currency::GBP | Currency::BDT | Currency::SGD => 2,
+            Currency::USD
+            | Currency::EUR
+            | Currency::GBP
+            | Currency::BDT
+            | Currency::SGD
+            | Currency::KES
+            | Currency::TZS
+            | Currency::GHS => 2,
+            Currency::UGX => 0,
             Currency::USDC => 6,
             Currency::BTC => 8,
         }
