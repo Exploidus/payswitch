@@ -21,7 +21,9 @@ pub use adapters::npsb::{
 pub use compliance::{ComplianceEngine, CompliancePolicy, ScreeningDecision};
 pub use currency::Currency;
 pub use error::PaySwitchError;
-pub use ledger::{Account, AccountType, Amount, Ledger, OutboundDispatch, Transfer, TransferStatus};
+pub use ledger::{
+    Account, AccountType, Amount, Ledger, OutboundDispatch, Transfer, TransferStatus,
+};
 pub use metrics::{
     reconcile_statement, AmountMismatch, ReconciliationDiff, ReconciliationReport, StatementEntry,
 };

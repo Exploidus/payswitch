@@ -30,7 +30,10 @@ fn hold_ttl_expiry_and_batch_sweeper_release_phantom_balance() {
     let h_live = ledger
         .reserve_hold_with_ttl(src, dst, Amount(1_000), Currency::USD, far)
         .unwrap();
-    assert_eq!(ledger.get_account(src).unwrap().available_balance(), Amount(5_000));
+    assert_eq!(
+        ledger.get_account(src).unwrap().available_balance(),
+        Amount(5_000)
+    );
 
     let after = soon + Duration::seconds(1);
     std::thread::sleep(std::time::Duration::from_millis(80));
@@ -49,7 +52,10 @@ fn hold_ttl_expiry_and_batch_sweeper_release_phantom_balance() {
         ledger.get_transfer(h_live.id).unwrap().status,
         TransferStatus::Pending
     );
-    assert_eq!(ledger.get_account(src).unwrap().available_balance(), Amount(9_000));
+    assert_eq!(
+        ledger.get_account(src).unwrap().available_balance(),
+        Amount(9_000)
+    );
     assert!(ledger.verify_ledger_invariants());
 
     // WAL replay must preserve the swept state and available balance.
@@ -114,7 +120,10 @@ fn outbound_dispatch_idempotency_and_statement_reconciliation_diff() {
     // Crash-replay preserves outbound dispatches.
     let (replayed, _) = boot_ledger_from_wal(&wal_path, b"test-signing-key").unwrap();
     assert_eq!(
-        replayed.get_outbound_dispatch("bkash-001").unwrap().external_ref,
+        replayed
+            .get_outbound_dispatch("bkash-001")
+            .unwrap()
+            .external_ref,
         "BK-CONF-1"
     );
 
@@ -172,13 +181,7 @@ fn fx_quote_expiry_tolerance_and_partial_refund_with_rounding_account() {
     // Rate 1 USD = 120.00 BDT (12000 / 100).
     let orig_route = CrossBorderRoute::new(Currency::USD, Currency::BDT, 12_000, 100, 100);
     let mut pending = router
-        .reserve_cross_border_settlement_with_ttl(
-            nostro,
-            merchant,
-            Amount(10_000),
-            &orig_route,
-            60,
-        )
+        .reserve_cross_border_settlement_with_ttl(nostro, merchant, Amount(10_000), &orig_route, 60)
         .unwrap();
 
     let expired_at = Utc::now() + Duration::seconds(120);
@@ -220,8 +223,14 @@ fn fx_quote_expiry_tolerance_and_partial_refund_with_rounding_account() {
         .unwrap();
     assert!(cap.requoted);
     assert_eq!(cap.slippage_bps, 25);
-    assert_eq!(ledger.get_account(merchant).unwrap().settled_balance, Amount(9_900));
-    assert_eq!(ledger.get_account(fee_acc).unwrap().settled_balance, Amount(100));
+    assert_eq!(
+        ledger.get_account(merchant).unwrap().settled_balance,
+        Amount(9_900)
+    );
+    assert_eq!(
+        ledger.get_account(fee_acc).unwrap().settled_balance,
+        Amount(100)
+    );
 
     // Partial refund of 3_333 net cents: proportional fee = 3333 * 100 / 9900 = 33 rem 6600.
     // Rounding dust (1 cent) goes explicitly to rounding_acc.
@@ -235,8 +244,17 @@ fn fx_quote_expiry_tolerance_and_partial_refund_with_rounding_account() {
         .unwrap();
     assert_eq!(refund.fee_refund, Amount(33));
     assert_eq!(refund.rounding_dust, Amount(1));
-    assert_eq!(ledger.get_account(rounding_acc).unwrap().settled_balance, Amount(1));
-    assert_eq!(ledger.get_account(merchant).unwrap().settled_balance, Amount(6_567));
-    assert_eq!(ledger.get_account(fee_acc).unwrap().settled_balance, Amount(66));
+    assert_eq!(
+        ledger.get_account(rounding_acc).unwrap().settled_balance,
+        Amount(1)
+    );
+    assert_eq!(
+        ledger.get_account(merchant).unwrap().settled_balance,
+        Amount(6_567)
+    );
+    assert_eq!(
+        ledger.get_account(fee_acc).unwrap().settled_balance,
+        Amount(66)
+    );
     assert!(ledger.verify_ledger_invariants());
 }

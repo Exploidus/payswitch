@@ -238,8 +238,8 @@ impl<'a> PaymentRouter<'a> {
 
         if let Some(exp) = pending.quote_expires_at {
             if now > exp {
-                let route = current_route
-                    .ok_or(PaySwitchError::QuoteExpired(pending.hold_transfer_id))?;
+                let route =
+                    current_route.ok_or(PaySwitchError::QuoteExpired(pending.hold_transfer_id))?;
                 if route.source_currency != pending.source_currency
                     || route.target_currency != pending.target_currency
                 {
@@ -257,10 +257,7 @@ impl<'a> PaymentRouter<'a> {
                 let orig = pending.converted_target_amount.0;
                 if orig > 0 {
                     let diff = new_target.0.abs_diff(orig);
-                    slippage_bps = diff
-                        .checked_mul(10_000)
-                        .ok_or(PaySwitchError::Overflow)?
-                        / orig;
+                    slippage_bps = diff.checked_mul(10_000).ok_or(PaySwitchError::Overflow)? / orig;
                     if slippage_bps > max_slippage_bps {
                         return Err(PaySwitchError::QuoteSlippageExceeded {
                             expected: orig,
@@ -365,10 +362,7 @@ impl<'a> PaymentRouter<'a> {
                     "platform_fee_id is required to reverse proportional fee".into(),
                 )
             })?;
-            let remaining_fee = settled
-                .fee_amount
-                .0
-                .saturating_sub(settled.refunded_fee.0);
+            let remaining_fee = settled.fee_amount.0.saturating_sub(settled.refunded_fee.0);
             let num = refund_net_source
                 .0
                 .checked_mul(settled.fee_amount.0)

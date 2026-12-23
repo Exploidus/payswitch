@@ -1253,7 +1253,8 @@ impl Ledger {
                 confirmed: false,
             },
         )?;
-        st.outbound_dispatches.insert(key.to_string(), entry.clone());
+        st.outbound_dispatches
+            .insert(key.to_string(), entry.clone());
         Ok(entry)
     }
 
@@ -1266,11 +1267,9 @@ impl Ledger {
         check_key(key)?;
         let (wal, feed) = self.current_wal_and_feed();
         let mut st = self.state.write();
-        let current = st
-            .outbound_dispatches
-            .get(key)
-            .cloned()
-            .ok_or_else(|| PaySwitchError::InvalidRailRequest(format!("unknown outbound key {key}")))?;
+        let current = st.outbound_dispatches.get(key).cloned().ok_or_else(|| {
+            PaySwitchError::InvalidRailRequest(format!("unknown outbound key {key}"))
+        })?;
         let mut updated = current;
         if !external_ref.is_empty() {
             updated.external_ref = external_ref.to_string();
