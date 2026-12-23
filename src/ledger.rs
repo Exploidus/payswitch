@@ -73,8 +73,21 @@ pub struct Transfer {
     pub currency: Currency,
     pub status: TransferStatus,
     pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
     pub previous_entry_hash: [u8; 32],
     pub entry_hash: [u8; 32],
+}
+
+/// Crash-safe record of an outbound call to an external mobile money / bank rail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundDispatch {
+    pub key: String,
+    pub transfer_id: Uuid,
+    pub rail: String,
+    pub external_ref: String,
+    pub confirmed: bool,
+    pub recorded_at: DateTime<Utc>,
 }
 
 /// What an idempotency key was first used for, so a reused key with different
@@ -108,6 +121,8 @@ pub struct LedgerSnapshot {
     /// Checkpoint id the WAL started with when this snapshot was taken.
     #[serde(default)]
     pub previous_checkpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub outbound_dispatches: HashMap<String, OutboundDispatch>,
 }
 
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -162,6 +177,7 @@ struct State {
     accounts: HashMap<Uuid, Account>,
     transfers: HashMap<Uuid, Transfer>,
     idempotency: HashMap<String, IdemEntry>,
+    outbound_dispatches: HashMap<String, OutboundDispatch>,
     latest_hash: [u8; 32],
     /// Total value ever credited from outside the ledger. Internal transfers conserve value,
     /// so the sum of all balances must always equal this number.
@@ -349,6 +365,7 @@ impl State {
             currency,
             status: TransferStatus::Committed,
             timestamp: Utc::now(),
+            expires_at: None,
             previous_entry_hash: prev,
             entry_hash: compute_entry_hash(&prev, id, debit, credit, amount, currency),
         };
@@ -433,6 +450,7 @@ impl State {
                 currency,
                 status: TransferStatus::Committed,
                 timestamp: Utc::now(),
+                expires_at: None,
                 previous_entry_hash: prev,
                 entry_hash,
             });
@@ -453,6 +471,7 @@ impl State {
         credit: Uuid,
         amount: Amount,
         currency: Currency,
+        expires_at: Option<DateTime<Utc>>,
     ) -> Result<Transfer, PaySwitchError> {
         self.validate_transfer(debit, credit, amount, currency)?;
         let transfer = Transfer {
@@ -463,6 +482,7 @@ impl State {
             currency,
             status: TransferStatus::Pending,
             timestamp: Utc::now(),
+            expires_at,
             previous_entry_hash: [0u8; 32],
             entry_hash: [0u8; 32],
         };
@@ -475,6 +495,7 @@ impl State {
         &mut self,
         sink: JournalSink<'_>,
         transfer_id: Uuid,
+        enforce_expiry: bool,
     ) -> Result<Transfer, PaySwitchError> {
         let tr = self
             .transfers
@@ -483,6 +504,13 @@ impl State {
             .ok_or(PaySwitchError::InvalidTransferState(transfer_id))?;
         if tr.status != TransferStatus::Pending {
             return Err(PaySwitchError::InvalidTransferState(transfer_id));
+        }
+        if enforce_expiry {
+            if let Some(exp) = tr.expires_at {
+                if Utc::now() > exp {
+                    return Err(PaySwitchError::HoldExpired(transfer_id));
+                }
+            }
         }
 
         // Validate BOTH legs before mutating either, so a failure can never destroy value.
@@ -691,7 +719,7 @@ impl Ledger {
         let (wal, feed) = self.current_wal_and_feed();
         let mut st = self.state.write();
 
-        // 1. Validate hold commit preconditions
+        // Validate hold commit preconditions
         let hold = st
             .transfers
             .get(&hold_id)
@@ -699,6 +727,11 @@ impl Ledger {
             .clone();
         if hold.status != TransferStatus::Pending {
             return Err(PaySwitchError::InvalidTransferState(hold_id));
+        }
+        if let Some(exp) = hold.expires_at {
+            if Utc::now() > exp {
+                return Err(PaySwitchError::HoldExpired(hold_id));
+            }
         }
         let hold_credit = st.active_account(hold.credit_account_id, hold.currency)?;
         hold_credit
@@ -716,7 +749,7 @@ impl Ledger {
             ));
         }
 
-        // 2. Validate fee transfer preconditions (accounting for the pending hold being settled)
+        // Validate fee transfer preconditions (accounting for the pending hold being settled)
         if fee_amount.0 > 0 {
             if fee_source_id == fee_account_id {
                 return Err(PaySwitchError::IdenticalAccounts(fee_source_id));
@@ -740,7 +773,7 @@ impl Ledger {
                 .ok_or(PaySwitchError::Overflow)?;
         }
 
-        // 3. Journal ONE record that covers both effects, then apply both under the same lock.
+        // Journal ONE record that covers both effects, then apply both under the same lock.
         //    A failed journal write leaves memory untouched; a crash replays both or neither.
         let sink = JournalSink {
             wal: wal.as_deref(),
@@ -773,6 +806,7 @@ impl Ledger {
                 currency: fee_currency,
                 status: TransferStatus::Committed,
                 timestamp: Utc::now(),
+                expires_at: None,
                 previous_entry_hash: commit_hash,
                 entry_hash,
             };
@@ -783,11 +817,11 @@ impl Ledger {
                     fee: fee_tr.clone(),
                 },
             )?;
-            let committed = st.do_commit(JournalSink::default(), hold_id)?;
+            let committed = st.do_commit(JournalSink::default(), hold_id, false)?;
             st.apply_committed(&fee_tr);
             Ok(committed)
         } else {
-            st.do_commit(sink, hold_id)
+            st.do_commit(sink, hold_id, true)
         }
     }
 
@@ -829,7 +863,7 @@ impl Ledger {
             }
             WalRecord::Hold(t) => st.restore_hold(t),
             WalRecord::CommitHold { transfer_id } => st
-                .do_commit(JournalSink::default(), transfer_id)
+                .do_commit(JournalSink::default(), transfer_id, false)
                 .map(|_| ()),
             WalRecord::VoidHold { transfer_id } => {
                 st.do_void(JournalSink::default(), transfer_id).map(|_| ())
@@ -838,10 +872,38 @@ impl Ledger {
                 st.do_set_active(JournalSink::default(), id, active)
             }
             WalRecord::CommitHoldWithFee { transfer_id, fee } => {
-                st.do_commit(JournalSink::default(), transfer_id)?;
+                st.do_commit(JournalSink::default(), transfer_id, false)?;
                 st.restore_transfer(fee, None)
             }
             WalRecord::Checkpoint { .. } => Ok(()),
+            WalRecord::SweepExpiredHolds { transfer_ids } => {
+                for tid in transfer_ids {
+                    if let Some(tr) = st.transfers.get(&tid) {
+                        if tr.status == TransferStatus::Pending {
+                            st.do_void(JournalSink::default(), tid)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            WalRecord::RecordOutboundDispatch {
+                key,
+                transfer_id,
+                rail,
+                external_ref,
+                confirmed,
+            } => {
+                let entry = OutboundDispatch {
+                    key: key.clone(),
+                    transfer_id,
+                    rail,
+                    external_ref,
+                    confirmed,
+                    recorded_at: Utc::now(),
+                };
+                st.outbound_dispatches.insert(key, entry);
+                Ok(())
+            }
         }
     }
 
@@ -1072,7 +1134,179 @@ impl Ledger {
             credit_account_id,
             amount,
             currency,
+            None,
         )
+    }
+
+    /// Reserves a two-phase hold that expires at `expires_at`.
+    pub fn reserve_hold_with_ttl(
+        &self,
+        debit_account_id: Uuid,
+        credit_account_id: Uuid,
+        amount: Amount,
+        currency: Currency,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Transfer, PaySwitchError> {
+        if expires_at <= Utc::now() {
+            return Err(PaySwitchError::InvalidRailRequest(
+                "hold expires_at must be in the future".into(),
+            ));
+        }
+        let (wal, feed) = self.current_wal_and_feed();
+        self.state.write().do_hold(
+            JournalSink {
+                wal: wal.as_deref(),
+                feed: feed.as_deref(),
+            },
+            debit_account_id,
+            credit_account_id,
+            amount,
+            currency,
+            Some(expires_at),
+        )
+    }
+
+    /// Voids up to `max_batch` pending holds with `expires_at <= now` in one WAL record.
+    pub fn sweep_expired_holds(
+        &self,
+        now: DateTime<Utc>,
+        max_batch: usize,
+    ) -> Result<Vec<Uuid>, PaySwitchError> {
+        if max_batch == 0 {
+            return Ok(Vec::new());
+        }
+        let (wal, feed) = self.current_wal_and_feed();
+        let mut st = self.state.write();
+        let mut expired: Vec<(DateTime<Utc>, Uuid)> = st
+            .transfers
+            .values()
+            .filter_map(|tr| {
+                if tr.status == TransferStatus::Pending {
+                    if let Some(exp) = tr.expires_at {
+                        if exp <= now {
+                            return Some((exp, tr.id));
+                        }
+                    }
+                }
+                None
+            })
+            .collect();
+        if expired.is_empty() {
+            return Ok(Vec::new());
+        }
+        expired.sort_unstable();
+        expired.truncate(max_batch);
+        let transfer_ids: Vec<Uuid> = expired.into_iter().map(|(_, id)| id).collect();
+
+        let sink = JournalSink {
+            wal: wal.as_deref(),
+            feed: feed.as_deref(),
+        };
+        journal(
+            sink,
+            &WalRecord::SweepExpiredHolds {
+                transfer_ids: transfer_ids.clone(),
+            },
+        )?;
+        for &tid in &transfer_ids {
+            st.do_void(JournalSink::default(), tid)?;
+        }
+        Ok(transfer_ids)
+    }
+
+    /// Records an outbound rail dispatch by idempotency key before/during external submission.
+    pub fn register_outbound_dispatch(
+        &self,
+        key: &str,
+        transfer_id: Uuid,
+        rail: &str,
+        external_ref: &str,
+    ) -> Result<OutboundDispatch, PaySwitchError> {
+        check_key(key)?;
+        let (wal, feed) = self.current_wal_and_feed();
+        let mut st = self.state.write();
+        if let Some(existing) = st.outbound_dispatches.get(key) {
+            if existing.transfer_id != transfer_id || existing.rail != rail {
+                return Err(PaySwitchError::IdempotencyKeyReuse(key.to_string()));
+            }
+            return Ok(existing.clone());
+        }
+        let entry = OutboundDispatch {
+            key: key.to_string(),
+            transfer_id,
+            rail: rail.to_string(),
+            external_ref: external_ref.to_string(),
+            confirmed: false,
+            recorded_at: Utc::now(),
+        };
+        let sink = JournalSink {
+            wal: wal.as_deref(),
+            feed: feed.as_deref(),
+        };
+        journal(
+            sink,
+            &WalRecord::RecordOutboundDispatch {
+                key: entry.key.clone(),
+                transfer_id,
+                rail: entry.rail.clone(),
+                external_ref: entry.external_ref.clone(),
+                confirmed: false,
+            },
+        )?;
+        st.outbound_dispatches.insert(key.to_string(), entry.clone());
+        Ok(entry)
+    }
+
+    /// Marks an outbound rail dispatch as confirmed with the counterpart's external reference.
+    pub fn confirm_outbound_dispatch(
+        &self,
+        key: &str,
+        external_ref: &str,
+    ) -> Result<OutboundDispatch, PaySwitchError> {
+        check_key(key)?;
+        let (wal, feed) = self.current_wal_and_feed();
+        let mut st = self.state.write();
+        let current = st
+            .outbound_dispatches
+            .get(key)
+            .cloned()
+            .ok_or_else(|| PaySwitchError::InvalidRailRequest(format!("unknown outbound key {key}")))?;
+        let mut updated = current;
+        if !external_ref.is_empty() {
+            updated.external_ref = external_ref.to_string();
+        }
+        updated.confirmed = true;
+        updated.recorded_at = Utc::now();
+        let sink = JournalSink {
+            wal: wal.as_deref(),
+            feed: feed.as_deref(),
+        };
+        journal(
+            sink,
+            &WalRecord::RecordOutboundDispatch {
+                key: updated.key.clone(),
+                transfer_id: updated.transfer_id,
+                rail: updated.rail.clone(),
+                external_ref: updated.external_ref.clone(),
+                confirmed: true,
+            },
+        )?;
+        st.outbound_dispatches
+            .insert(key.to_string(), updated.clone());
+        Ok(updated)
+    }
+
+    pub fn get_outbound_dispatch(&self, key: &str) -> Option<OutboundDispatch> {
+        self.state.read().outbound_dispatches.get(key).cloned()
+    }
+
+    pub fn list_outbound_dispatches(&self) -> Vec<OutboundDispatch> {
+        self.state
+            .read()
+            .outbound_dispatches
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn commit_hold(&self, transfer_id: Uuid) -> Result<Transfer, PaySwitchError> {
@@ -1083,6 +1317,7 @@ impl Ledger {
                 feed: feed.as_deref(),
             },
             transfer_id,
+            true,
         )
     }
 
@@ -1140,6 +1375,10 @@ impl Ledger {
         self.state.read().transfers.get(&transfer_id).cloned()
     }
 
+    pub fn list_transfers(&self) -> Vec<Transfer> {
+        self.state.read().transfers.values().cloned().collect()
+    }
+
     pub fn export_accounts(&self) -> Vec<Account> {
         self.state.read().accounts.values().cloned().collect()
     }
@@ -1154,6 +1393,7 @@ impl Ledger {
             total_inbound: st.total_inbound,
             checkpoint_id: None,
             previous_checkpoint_id: None,
+            outbound_dispatches: st.outbound_dispatches.clone(),
         }
     }
 
@@ -1174,6 +1414,7 @@ impl Ledger {
             total_inbound: st.total_inbound,
             checkpoint_id: None,
             previous_checkpoint_id: None,
+            outbound_dispatches: st.outbound_dispatches.clone(),
         };
         let result = wal.checkpoint(snapshot, signing_key);
         drop(st);
@@ -1203,6 +1444,7 @@ impl Ledger {
             state.transfers.insert(tr.id, tr);
         }
         state.idempotency = snap.idempotency;
+        state.outbound_dispatches = snap.outbound_dispatches;
         state.total_inbound = snap.total_inbound;
         state.latest_hash = snap.merkle_tip;
     }

@@ -70,6 +70,18 @@ pub enum WalRecord {
     Checkpoint {
         id: Uuid,
     },
+    /// Batch-voids expired holds in one WAL record.
+    SweepExpiredHolds {
+        transfer_ids: Vec<Uuid>,
+    },
+    /// Idempotent outbound rail dispatch record for crash recovery.
+    RecordOutboundDispatch {
+        key: String,
+        transfer_id: Uuid,
+        rail: String,
+        external_ref: String,
+        confirmed: bool,
+    },
 }
 
 struct Inner {

@@ -27,6 +27,19 @@ pub enum PaySwitchError {
     #[error("Transfer already committed or canceled: {0}")]
     InvalidTransferState(Uuid),
 
+    #[error("Hold expired: {0}")]
+    HoldExpired(Uuid),
+
+    #[error("FX quote expired for hold {0}")]
+    QuoteExpired(Uuid),
+
+    #[error("FX slippage exceeded tolerance ({max_slippage_bps} bps): expected {expected}, got {actual}")]
+    QuoteSlippageExceeded {
+        expected: u128,
+        actual: u128,
+        max_slippage_bps: u128,
+    },
+
     #[error("Amount must be strictly positive")]
     InvalidAmount,
 

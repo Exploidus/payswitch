@@ -21,7 +21,12 @@ pub use adapters::npsb::{
 pub use compliance::{ComplianceEngine, CompliancePolicy, ScreeningDecision};
 pub use currency::Currency;
 pub use error::PaySwitchError;
-pub use ledger::{Account, AccountType, Amount, Ledger, Transfer, TransferStatus};
-pub use router::{CrossBorderRoute, PaymentRouter};
+pub use ledger::{Account, AccountType, Amount, Ledger, OutboundDispatch, Transfer, TransferStatus};
+pub use metrics::{
+    reconcile_statement, AmountMismatch, ReconciliationDiff, ReconciliationReport, StatementEntry,
+};
+pub use router::{
+    CrossBorderRoute, FxCaptureResult, PartialFxRefundResult, PaymentRouter, PendingFxSettlement,
+};
 pub use server::{create_router, AppState};
 pub use wal::{WalRecord, WriteAheadLog};

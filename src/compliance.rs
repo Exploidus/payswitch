@@ -115,7 +115,7 @@ impl ComplianceEngine {
         amount: Amount,
         counterparty_name: &str,
     ) -> Result<ScreeningDecision, PaySwitchError> {
-        // 1. Sanctions Check
+        // Sanctions Check
         let name_decision = self.screen_entity_name(counterparty_name);
         if name_decision == ScreeningDecision::Blocked {
             return Err(PaySwitchError::Compliance(format!(
@@ -134,7 +134,7 @@ impl ComplianceEngine {
         // Prune entries older than 24 hours
         history.retain(|(timestamp, _)| *timestamp > one_day_ago);
 
-        // 2. Velocity Checks
+        // Velocity Checks
         let hourly_count = history.iter().filter(|(ts, _)| *ts > one_hour_ago).count();
 
         if hourly_count >= self.policy.max_hourly_velocity_count {
@@ -159,7 +159,7 @@ impl ComplianceEngine {
         // Record screened transaction in velocity window
         history.push((now, amount.0));
 
-        // 3. Single Transaction Limit / unscreenable-name check
+        // Single Transaction Limit / unscreenable-name check
         if amount.0 > self.policy.max_single_transaction_limit
             || name_decision == ScreeningDecision::FlaggedForManualReview
         {
