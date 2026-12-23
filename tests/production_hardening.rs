@@ -571,6 +571,7 @@ fn test_replica_rejects_invalid_transfer_without_advancing_seq() {
         currency: Currency::USD,
         status: TransferStatus::Committed,
         timestamp: Utc::now(),
+        expires_at: None,
         previous_entry_hash: [0u8; 32],
         entry_hash: [0xAB; 32],
     }));
