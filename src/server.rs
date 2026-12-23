@@ -34,7 +34,10 @@ use crate::currency::Currency;
 use crate::error::PaySwitchError;
 use crate::ha::{ReplicatedEntry, ReplicationFeed};
 use crate::ledger::{AccountType, Amount, Ledger, Transfer};
-use crate::metrics::{generate_reconciliation_report, MetricsRegistry, ReconciliationReport};
+use crate::metrics::{
+    generate_reconciliation_report, reconcile_statement, MetricsRegistry, ReconciliationReport,
+    StatementEntry,
+};
 use crate::router::{CrossBorderRoute, PaymentRouter, PendingFxSettlement};
 use crate::worker::{SettlementJob, SettlementQueue};
 use parking_lot::Mutex;
@@ -183,6 +186,9 @@ fn fail<T>(e: PaySwitchError) -> ApiResult<T> {
         | PaySwitchError::DuplicateTransfer(_)
         | PaySwitchError::DuplicateAccount(_)
         | PaySwitchError::InvalidTransferState(_)
+        | PaySwitchError::HoldExpired(_)
+        | PaySwitchError::QuoteExpired(_)
+        | PaySwitchError::QuoteSlippageExceeded { .. }
         | PaySwitchError::IdempotencyKeyReuse(_) => StatusCode::CONFLICT,
         PaySwitchError::Compliance(_) => StatusCode::FORBIDDEN,
         PaySwitchError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -420,6 +426,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/api/v1/reconciliation/report",
             get(reconciliation_report_handler),
         )
+        .route(
+            "/api/v1/reconciliation/statement",
+            post(reconcile_statement_handler),
+        )
+        .route("/api/v1/holds/sweep", post(sweep_expired_holds_handler))
         .route("/api/v1/replication/feed", get(replication_feed_handler))
         .route("/api/v1/settlements/btc/confirm", post(btc_confirm_handler))
         .route("/metrics", get(prometheus_metrics_handler))
@@ -1192,6 +1203,46 @@ async fn reconciliation_report_handler(State(state): State<Arc<AppState>>) -> im
         .fetch_add(1, Ordering::Relaxed);
     *state.reconciliation_cache.lock() = Some((Instant::now(), report.clone()));
     (StatusCode::OK, Json(ApiResponse::ok(report)))
+}
+
+#[derive(Deserialize)]
+struct SweepHoldsRequest {
+    #[serde(default = "default_sweep_batch")]
+    max_batch: usize,
+}
+
+fn default_sweep_batch() -> usize {
+    100
+}
+
+async fn sweep_expired_holds_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SweepHoldsRequest>,
+) -> impl IntoResponse {
+    match state
+        .ledger
+        .sweep_expired_holds(chrono::Utc::now(), req.max_batch.min(10_000))
+    {
+        Ok(voided_ids) => (StatusCode::OK, Json(ApiResponse::ok(voided_ids))),
+        Err(e) => fail(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReconcileStatementRequest {
+    entries: Vec<StatementEntry>,
+}
+
+async fn reconcile_statement_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ReconcileStatementRequest>,
+) -> impl IntoResponse {
+    let diff = reconcile_statement(&state.ledger, &req.entries);
+    state
+        .metrics
+        .reconciliation_runs_total
+        .fetch_add(1, Ordering::Relaxed);
+    (StatusCode::OK, Json(ApiResponse::ok(diff)))
 }
 
 async fn prometheus_metrics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {

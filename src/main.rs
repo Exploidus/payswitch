@@ -98,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => Arc::new(Ledger::new()),
     };
 
-    // 1. Durable Write-Ahead Log: replay first, then attach so replayed records are not re-journaled.
+    // Replay the WAL first, then attach so replayed records are not re-journaled.
     //    A financial node must not silently run without durability, so failure to open the WAL or to
     //    replay it aborts startup unless in-memory mode is explicitly requested.
     let wal_path =
@@ -138,11 +138,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 2. Initialize Compliance & AML Engine
     let compliance = Arc::new(ComplianceEngine::new(CompliancePolicy::default()));
     info!("Compliance and AML Watchlist Screening Engine active.");
 
-    // 3. Optional demonstration accounts (opt-in; journaled through the WAL like any other write).
+    // Optional demonstration accounts (opt-in; journaled through the WAL like any other write).
     if env_flag("PAYSWITCH_DEMO") {
         let nostro_usd = Uuid::from_u128(DEMO_NOSTRO_ID);
         let platform_revenue_usd = Uuid::from_u128(DEMO_REVENUE_ID);
@@ -165,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("  - Demonstration Merchant [USD]: {}", merchant_usd);
     }
 
-    // 4. API security configuration.
+    // API security configuration.
     let api_key = std::env::var("PAYSWITCH_API_KEY")
         .ok()
         .filter(|k| !k.is_empty());
@@ -227,7 +226,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => BtcNetwork::Mainnet,
     };
 
-    // 5. Assemble Server State and start the HTTP REST API.
     let mut state = AppState::new(ledger, compliance).with_btc_network(btc_network);
     if let Some(key) = api_key {
         state = state.with_api_key(key);

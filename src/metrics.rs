@@ -1,8 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use uuid::Uuid;
 
-use crate::ledger::Ledger;
+use crate::currency::Currency;
+use crate::ledger::{Amount, Ledger, TransferStatus};
 
 #[derive(Default)]
 pub struct MetricsRegistry {
@@ -67,5 +70,96 @@ pub fn generate_reconciliation_report(ledger: &Ledger) -> ReconciliationReport {
         merkle_tip_hex: tip_hex,
         account_count: ledger.account_count(),
         transfer_count: ledger.transfer_count(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementEntry {
+    pub external_ref: String,
+    pub amount: Amount,
+    pub currency: Currency,
+    pub settled_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmountMismatch {
+    pub external_ref: String,
+    pub transfer_id: Uuid,
+    pub ledger_amount: Amount,
+    pub statement_amount: Amount,
+    pub ledger_currency: Currency,
+    pub statement_currency: Currency,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconciliationDiff {
+    pub generated_at: DateTime<Utc>,
+    pub matched: Vec<String>,
+    pub missing_in_ledger: Vec<StatementEntry>,
+    pub missing_in_statement: Vec<Uuid>,
+    pub amount_mismatches: Vec<AmountMismatch>,
+}
+
+/// Reconciles an external statement against committed transfers and outbound dispatches.
+pub fn reconcile_statement(ledger: &Ledger, statement: &[StatementEntry]) -> ReconciliationDiff {
+    let transfers = ledger.list_transfers();
+    let by_id: HashMap<Uuid, _> = transfers.into_iter().map(|t| (t.id, t)).collect();
+    let dispatches = ledger.list_outbound_dispatches();
+
+    let mut ref_to_tid: HashMap<String, Uuid> = HashMap::new();
+    for d in &dispatches {
+        if !d.external_ref.is_empty() {
+            ref_to_tid.insert(d.external_ref.clone(), d.transfer_id);
+        }
+        ref_to_tid.insert(d.key.clone(), d.transfer_id);
+    }
+
+    let mut matched = Vec::new();
+    let mut missing_in_ledger = Vec::new();
+    let mut amount_mismatches = Vec::new();
+    let mut seen_tids: HashSet<Uuid> = HashSet::new();
+
+    for entry in statement {
+        let tid = ref_to_tid
+            .get(&entry.external_ref)
+            .copied()
+            .or_else(|| Uuid::parse_str(&entry.external_ref).ok());
+        match tid.and_then(|id| by_id.get(&id)) {
+            Some(tr) if tr.status == TransferStatus::Committed => {
+                seen_tids.insert(tr.id);
+                if tr.amount == entry.amount && tr.currency == entry.currency {
+                    matched.push(entry.external_ref.clone());
+                } else {
+                    amount_mismatches.push(AmountMismatch {
+                        external_ref: entry.external_ref.clone(),
+                        transfer_id: tr.id,
+                        ledger_amount: tr.amount,
+                        statement_amount: entry.amount,
+                        ledger_currency: tr.currency,
+                        statement_currency: entry.currency,
+                    });
+                }
+            }
+            _ => missing_in_ledger.push(entry.clone()),
+        }
+    }
+
+    let mut missing_in_statement = Vec::new();
+    for d in dispatches {
+        if !seen_tids.contains(&d.transfer_id) {
+            if let Some(tr) = by_id.get(&d.transfer_id) {
+                if tr.status == TransferStatus::Committed {
+                    missing_in_statement.push(d.transfer_id);
+                }
+            }
+        }
+    }
+
+    ReconciliationDiff {
+        generated_at: Utc::now(),
+        matched,
+        missing_in_ledger,
+        missing_in_statement,
+        amount_mismatches,
     }
 }
