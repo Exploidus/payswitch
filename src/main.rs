@@ -3,8 +3,10 @@
 
 use payswitch::adapters::bitcoin::BtcNetwork;
 use payswitch::adapters::instant_mfs::InstantRail;
+use payswitch::adapters::mpesa_momo::{parse_mpesa_statement_csv, parse_mtn_momo_statement_csv};
 use payswitch::adapters::transport::{BitcoindRpcClient, EvmJsonRpcClient};
 use payswitch::auth::{ApiRole, AuthRegistry, RateLimiter};
+use payswitch::metrics::{reconcile_statement, StatementEntry};
 use payswitch::server::create_protected_router;
 use payswitch::wal::boot_durable_ledger;
 use payswitch::worker::SettlementQueue;
@@ -44,8 +46,109 @@ fn parse_btc_network(value: &str) -> Result<BtcNetwork, String> {
     }
 }
 
+fn run_reconcile_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut wal_path =
+        std::env::var("PAYSWITCH_WAL_PATH").unwrap_or_else(|_| "payswitch.wal".to_string());
+    let mut statement_path: Option<String> = None;
+    let mut provider = "json".to_string();
+    let mut currency_str = "KES".to_string();
+    let mut format = "csv".to_string();
+    let mut out_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wal" if i + 1 < args.len() => {
+                wal_path = args[i + 1].clone();
+                i += 2;
+            }
+            "--statement" if i + 1 < args.len() => {
+                statement_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--provider" if i + 1 < args.len() => {
+                provider = args[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "--currency" if i + 1 < args.len() => {
+                currency_str = args[i + 1].to_ascii_uppercase();
+                i += 2;
+            }
+            "--format" if i + 1 < args.len() => {
+                format = args[i + 1].to_ascii_lowercase();
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: payswitch-node reconcile --wal <path> --statement <file> [--provider mpesa|momo|json] [--currency KES] [--format csv|json] [--out <file>]"
+                );
+                return Ok(());
+            }
+            other => return Err(format!("unknown reconcile flag '{}'", other).into()),
+        }
+    }
+
+    let stmt_file = statement_path.ok_or("missing required --statement <file> argument")?;
+    let raw = std::fs::read_to_string(&stmt_file)?;
+    let currency = match currency_str.as_str() {
+        "USD" => Currency::USD,
+        "EUR" => Currency::EUR,
+        "GBP" => Currency::GBP,
+        "BDT" => Currency::BDT,
+        "SGD" => Currency::SGD,
+        "KES" => Currency::KES,
+        "UGX" => Currency::UGX,
+        "TZS" => Currency::TZS,
+        "GHS" => Currency::GHS,
+        "USDC" => Currency::USDC,
+        "BTC" => Currency::BTC,
+        other => return Err(format!("unsupported currency '{}'", other).into()),
+    };
+
+    let entries: Vec<StatementEntry> = match provider.as_str() {
+        "mpesa" => parse_mpesa_statement_csv(&raw, currency)?,
+        "momo" => parse_mtn_momo_statement_csv(&raw)?,
+        "json" => serde_json::from_str(&raw)?,
+        other => {
+            return Err(format!(
+                "unsupported provider '{}' (expected mpesa|momo|json)",
+                other
+            )
+            .into())
+        }
+    };
+
+    let ledger = Ledger::new();
+    let wal = WriteAheadLog::open(&wal_path)?;
+    for record in wal.recover()? {
+        ledger.apply_wal_record(record)?;
+    }
+
+    let diff = reconcile_statement(&ledger, &entries);
+    let rendered = match format.as_str() {
+        "json" => diff.to_json_pretty(),
+        "csv" => diff.to_csv(),
+        other => return Err(format!("unsupported format '{}' (expected csv|json)", other).into()),
+    };
+
+    if let Some(path) = out_path {
+        std::fs::write(&path, rendered)?;
+    } else {
+        print!("{}", rendered);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("reconcile") {
+        return run_reconcile_cli(&args[2..]);
+    }
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .finish();

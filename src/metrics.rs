@@ -163,3 +163,55 @@ pub fn reconcile_statement(ledger: &Ledger, statement: &[StatementEntry]) -> Rec
         amount_mismatches,
     }
 }
+
+impl ReconciliationDiff {
+    pub fn has_mismatches(&self) -> bool {
+        !self.missing_in_ledger.is_empty()
+            || !self.missing_in_statement.is_empty()
+            || !self.amount_mismatches.is_empty()
+    }
+
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Renders unmatched rows (missing in ledger, missing in statement, amount mismatches) as CSV.
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "kind,external_ref,transfer_id,ledger_amount,statement_amount,ledger_currency,statement_currency,settled_at\n",
+        );
+        for e in &self.missing_in_ledger {
+            out.push_str(&format!(
+                "missing_in_ledger,{},,,{},{},{},{}\n",
+                csv_escape(&e.external_ref),
+                e.amount.0,
+                e.currency,
+                e.currency,
+                e.settled_at.to_rfc3339()
+            ));
+        }
+        for tid in &self.missing_in_statement {
+            out.push_str(&format!("missing_in_statement,,{},,,,,\n", tid));
+        }
+        for m in &self.amount_mismatches {
+            out.push_str(&format!(
+                "amount_mismatch,{},{},{},{},{},{},\n",
+                csv_escape(&m.external_ref),
+                m.transfer_id,
+                m.ledger_amount.0,
+                m.statement_amount.0,
+                m.ledger_currency,
+                m.statement_currency
+            ));
+        }
+        out
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
