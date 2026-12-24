@@ -25,6 +25,7 @@ use crate::adapters::iso20022::{
     Camt053BankStatement, Pacs008CreditTransfer, Pacs009InstitutionTransfer,
 };
 use crate::adapters::iso8583::Iso8583Message;
+use crate::adapters::mpesa_momo::{MpesaDarajaAdapter, MtnMomoCallback};
 use crate::adapters::stablecoin::{
     validate_evm_address, validate_solana_address, StablecoinAdapter, StablecoinChain,
 };
@@ -437,6 +438,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             post(reconcile_statement_handler),
         )
         .route("/api/v1/holds/sweep", post(sweep_expired_holds_handler))
+        .route("/api/v1/webhooks/mpesa", post(mpesa_webhook_handler))
+        .route("/api/v1/webhooks/momo", post(momo_webhook_handler))
         .route("/api/v1/replication/feed", get(replication_feed_handler))
         .route("/api/v1/settlements/btc/confirm", post(btc_confirm_handler))
         .route("/metrics", get(prometheus_metrics_handler))
@@ -1359,6 +1362,94 @@ async fn auth_rate_limit_middleware(
 
     let rebuilt = Request::from_parts(parts, axum::body::Body::from(bytes));
     Ok(next.run(rebuilt).await)
+}
+
+#[derive(Serialize)]
+struct MobileMoneyWebhookResponse {
+    accepted: bool,
+    confirmed: bool,
+    external_ref: String,
+    result_code: i32,
+}
+
+async fn mpesa_webhook_handler(
+    State(state): State<Arc<AppState>>,
+    body: String,
+) -> impl IntoResponse {
+    let parsed = match MpesaDarajaAdapter::parse_stk_callback(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiResponse::<MobileMoneyWebhookResponse>::err(
+                    e.to_string(),
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut confirmed = false;
+    let ext_ref = parsed
+        .mpesa_receipt_number
+        .clone()
+        .unwrap_or_else(|| parsed.checkout_request_id.clone());
+    if parsed.result_code == 0
+        && state
+            .ledger
+            .get_outbound_dispatch(&parsed.checkout_request_id)
+            .is_some()
+        && state
+            .ledger
+            .confirm_outbound_dispatch(&parsed.checkout_request_id, &ext_ref)
+            .is_ok()
+    {
+        confirmed = true;
+    }
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(MobileMoneyWebhookResponse {
+            accepted: true,
+            confirmed,
+            external_ref: ext_ref,
+            result_code: parsed.result_code,
+        })),
+    )
+        .into_response()
+}
+
+async fn momo_webhook_handler(
+    State(state): State<Arc<AppState>>,
+    Json(cb): Json<MtnMomoCallback>,
+) -> impl IntoResponse {
+    let mut confirmed = false;
+    let ext_ref = cb
+        .financial_transaction_id
+        .clone()
+        .unwrap_or_else(|| cb.external_id.clone());
+    let ok_status =
+        cb.status.eq_ignore_ascii_case("SUCCESSFUL") || cb.status.eq_ignore_ascii_case("COMPLETED");
+    if ok_status
+        && state
+            .ledger
+            .get_outbound_dispatch(&cb.external_id)
+            .is_some()
+        && state
+            .ledger
+            .confirm_outbound_dispatch(&cb.external_id, &ext_ref)
+            .is_ok()
+    {
+        confirmed = true;
+    }
+    (
+        StatusCode::OK,
+        Json(ApiResponse::ok(MobileMoneyWebhookResponse {
+            accepted: true,
+            confirmed,
+            external_ref: ext_ref,
+            result_code: if ok_status { 0 } else { -1 },
+        })),
+    )
+        .into_response()
 }
 
 /// Builds an Axum router with enforced HMAC-SHA256 signing, RBAC, and optional rate limiting.

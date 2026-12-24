@@ -170,6 +170,7 @@ pub struct MpesaStkCallbackResult {
     pub phone_number: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct MpesaDarajaAdapter {
     pub config: MpesaConfig,
 }
@@ -424,6 +425,7 @@ pub struct MtnTransferPayload {
     pub payee_note: String,
 }
 
+#[derive(Clone)]
 pub struct MtnMomoAdapter {
     pub config: MtnMomoConfig,
 }
@@ -563,4 +565,253 @@ pub fn parse_mtn_momo_statement_csv(csv: &str) -> Result<Vec<StatementEntry>, Pa
         });
     }
     Ok(entries)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MtnMomoCallback {
+    #[serde(rename = "externalId")]
+    pub external_id: String,
+    pub status: String,
+    #[serde(rename = "financialTransactionId")]
+    pub financial_transaction_id: Option<String>,
+}
+
+/// Async HTTP client for Safaricom M-Pesa Daraja sandbox/live APIs.
+#[derive(Clone)]
+pub struct MpesaDarajaClient {
+    http: reqwest::Client,
+    adapter: MpesaDarajaAdapter,
+    consumer_key: String,
+    consumer_secret: String,
+}
+
+impl std::fmt::Debug for MpesaDarajaClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MpesaDarajaClient")
+            .field("base_url", &self.adapter.base_url())
+            .field("short_code", &self.adapter.config.short_code)
+            .finish()
+    }
+}
+
+impl MpesaDarajaClient {
+    pub fn new(
+        config: MpesaConfig,
+        consumer_key: impl Into<String>,
+        consumer_secret: impl Into<String>,
+    ) -> Result<Self, PaySwitchError> {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("http client init: {}", e)))?;
+        Ok(Self {
+            http,
+            adapter: MpesaDarajaAdapter::new(config),
+            consumer_key: consumer_key.into(),
+            consumer_secret: consumer_secret.into(),
+        })
+    }
+
+    pub fn base_url(&self) -> &'static str {
+        self.adapter.base_url()
+    }
+
+    pub async fn fetch_oauth_token(&self) -> Result<String, PaySwitchError> {
+        let creds =
+            base64_encode(format!("{}:{}", self.consumer_key, self.consumer_secret).as_bytes());
+        let url = format!(
+            "{}/oauth/v1/generate?grant_type=client_credentials",
+            self.adapter.base_url()
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Basic {}", creds))
+            .send()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("daraja oauth: {}", e)))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("daraja oauth json: {}", e)))?;
+        if !status.is_success() {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "daraja oauth HTTP {}: {}",
+                status, body
+            )));
+        }
+        body.get("access_token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| PaySwitchError::InvalidRailRequest("missing access_token".into()))
+    }
+
+    pub async fn send_stk_push(
+        &self,
+        access_token: &str,
+        req: &MpesaStkPushRequest,
+    ) -> Result<serde_json::Value, PaySwitchError> {
+        let url = format!(
+            "{}/mpesa/stkpush/v1/processrequest",
+            self.adapter.base_url()
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("daraja stkpush: {}", e)))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            PaySwitchError::InvalidRailRequest(format!("daraja stkpush json: {}", e))
+        })?;
+        if !status.is_success() {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "daraja stkpush HTTP {}: {}",
+                status, body
+            )));
+        }
+        Ok(body)
+    }
+
+    pub async fn send_b2c_payout(
+        &self,
+        access_token: &str,
+        req: &MpesaB2cRequest,
+    ) -> Result<serde_json::Value, PaySwitchError> {
+        let url = format!("{}/mpesa/b2c/v3/paymentrequest", self.adapter.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("daraja b2c: {}", e)))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("daraja b2c json: {}", e)))?;
+        if !status.is_success() {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "daraja b2c HTTP {}: {}",
+                status, body
+            )));
+        }
+        Ok(body)
+    }
+}
+
+/// Async HTTP client for MTN MoMo Collection/Disbursement sandbox/live APIs.
+#[derive(Clone)]
+pub struct MtnMomoClient {
+    http: reqwest::Client,
+    adapter: MtnMomoAdapter,
+    api_user: String,
+    api_key: String,
+}
+
+impl std::fmt::Debug for MtnMomoClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtnMomoClient")
+            .field("base_url", &self.adapter.base_url())
+            .field(
+                "target_environment",
+                &self.adapter.config.target_environment,
+            )
+            .finish()
+    }
+}
+
+impl MtnMomoClient {
+    pub fn new(
+        config: MtnMomoConfig,
+        api_user: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Result<Self, PaySwitchError> {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("http client init: {}", e)))?;
+        Ok(Self {
+            http,
+            adapter: MtnMomoAdapter::new(config),
+            api_user: api_user.into(),
+            api_key: api_key.into(),
+        })
+    }
+
+    pub fn base_url(&self) -> &'static str {
+        self.adapter.base_url()
+    }
+
+    pub async fn fetch_access_token(&self) -> Result<String, PaySwitchError> {
+        let creds = base64_encode(format!("{}:{}", self.api_user, self.api_key).as_bytes());
+        let url = format!("{}/collection/token/", self.adapter.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Basic {}", creds))
+            .header(
+                "Ocp-Apim-Subscription-Key",
+                &self.adapter.config.subscription_key,
+            )
+            .send()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("momo token: {}", e)))?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("momo token json: {}", e)))?;
+        if !status.is_success() {
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "momo token HTTP {}: {}",
+                status, body
+            )));
+        }
+        body.get("access_token")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| PaySwitchError::InvalidRailRequest("missing access_token".into()))
+    }
+
+    pub async fn request_to_pay(
+        &self,
+        access_token: &str,
+        reference_id: &str,
+        payload: &MtnTransferPayload,
+    ) -> Result<(), PaySwitchError> {
+        let url = format!("{}/collection/v1_0/requesttopay", self.adapter.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .header("X-Reference-Id", reference_id)
+            .header(
+                "X-Target-Environment",
+                &self.adapter.config.target_environment,
+            )
+            .header(
+                "Ocp-Apim-Subscription-Key",
+                &self.adapter.config.subscription_key,
+            )
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| PaySwitchError::InvalidRailRequest(format!("momo rtp: {}", e)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(PaySwitchError::InvalidRailRequest(format!(
+                "momo rtp HTTP {}: {}",
+                status, txt
+            )));
+        }
+        Ok(())
+    }
 }

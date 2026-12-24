@@ -1,10 +1,16 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use payswitch::adapters::mpesa_momo::{
     normalize_msisdn, parse_mpesa_statement_csv, parse_mtn_momo_statement_csv, MpesaConfig,
-    MpesaDarajaAdapter, MtnMomoAdapter, MtnMomoConfig,
+    MpesaDarajaAdapter, MpesaDarajaClient, MtnMomoAdapter, MtnMomoClient, MtnMomoConfig,
 };
 use payswitch::metrics::reconcile_statement;
-use payswitch::{AccountType, Amount, Currency, Ledger, WriteAheadLog};
+use payswitch::{
+    create_router, AccountType, Amount, AppState, ComplianceEngine, CompliancePolicy, Currency,
+    Ledger, WriteAheadLog,
+};
 use std::sync::Arc;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 #[test]
@@ -141,4 +147,107 @@ MTN-992,2026-12-23 10:21:00,PAYMENT,SUCCESSFUL,10000,UGX,momo-missing
     assert!(json_out.contains("momo-missing"));
     assert!(json_out.contains("amount_mismatches"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mpesa_and_momo_webhook_endpoints_confirm_dispatches() {
+    let mpesa_client = MpesaDarajaClient::new(
+        MpesaConfig {
+            short_code: "174379".into(),
+            passkey: "pass".into(),
+            callback_url: "https://example.com/cb".into(),
+            sandbox: true,
+        },
+        "key",
+        "secret",
+    )
+    .unwrap();
+    assert_eq!(mpesa_client.base_url(), "https://sandbox.safaricom.co.ke");
+
+    let momo_client = MtnMomoClient::new(
+        MtnMomoConfig {
+            subscription_key: "sub".into(),
+            target_environment: "sandbox".into(),
+            sandbox: true,
+        },
+        "user",
+        "apikey",
+    )
+    .unwrap();
+    assert_eq!(
+        momo_client.base_url(),
+        "https://sandbox.momodeveloper.mtn.com"
+    );
+
+    let ledger = Arc::new(Ledger::new());
+    let src = ledger.create_account(AccountType::Asset, Currency::KES);
+    let dst = ledger.create_account(AccountType::Liability, Currency::KES);
+    ledger
+        .credit_inbound_settlement(src, Amount(100_000), Currency::KES)
+        .unwrap();
+    let tr = ledger
+        .execute_transfer(src, dst, Amount(10_000), Currency::KES)
+        .unwrap();
+    ledger
+        .register_outbound_dispatch("ws_CO_TEST_1", tr.id, "mpesa", "")
+        .unwrap();
+    ledger
+        .register_outbound_dispatch("momo_ext_1", tr.id, "momo", "")
+        .unwrap();
+
+    let state = Arc::new(AppState::new(
+        ledger.clone(),
+        Arc::new(ComplianceEngine::new(CompliancePolicy::default())),
+    ));
+    let app = create_router(state);
+
+    let cb_json = r#"{
+        "Body": {
+            "stkCallback": {
+                "MerchantRequestID": "m1",
+                "CheckoutRequestID": "ws_CO_TEST_1",
+                "ResultCode": 0,
+                "ResultDesc": "OK",
+                "CallbackMetadata": {
+                    "Item": [
+                        { "Name": "MpesaReceiptNumber", "Value": "MPESA_RCPT_9" }
+                    ]
+                }
+            }
+        }
+    }"#;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks/mpesa")
+                .header("content-type", "application/json")
+                .body(Body::from(cb_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let d1 = ledger.get_outbound_dispatch("ws_CO_TEST_1").unwrap();
+    assert!(d1.confirmed);
+    assert_eq!(d1.external_ref, "MPESA_RCPT_9");
+
+    let momo_cb =
+        r#"{"externalId":"momo_ext_1","status":"SUCCESSFUL","financialTransactionId":"FIN_77"}"#;
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks/momo")
+                .header("content-type", "application/json")
+                .body(Body::from(momo_cb))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let d2 = ledger.get_outbound_dispatch("momo_ext_1").unwrap();
+    assert!(d2.confirmed);
+    assert_eq!(d2.external_ref, "FIN_77");
 }
